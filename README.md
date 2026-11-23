@@ -32,6 +32,14 @@ hermes config set context.engine auto-topics
 
 > **Tip:** Auto-Topics occupies `context.engine`, so it works cleanly **alongside** any memory provider (`builtin`, `mem0`, `hindsight`, `mnemosyne`, etc.).
 
+## Hermes Desktop Pane (`desktop/plugin.js`)
+
+The plugin bundles a native Hermes Desktop UI pane and status-bar chip:
+- Shows all auto-topics as a clickable list in the left sidebar (`Auto-Topics` pane).
+- Clicking any topic switches your active topic immediately and previews its recent turns.
+- Includes one-click **Pin / Unpin** and a clickable **mode badge** (`hybrid` / `llm` / `off`).
+- In Hermes Desktop, enable the desktop half under **Settings → Plugins** (or **Capabilities → Plugins**) after installing.
+
 ## Slash Commands
 
 | Command | What it does |

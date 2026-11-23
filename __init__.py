@@ -7,6 +7,7 @@ import logging
 from .commands import register_commands
 from .engine import AutoTopicsEngine, RoutingBadgeRegistry, format_routing_badge
 from .router import AUX_TASK_KEY
+from .rpc import register_rpc_methods
 
 logger = logging.getLogger("hermes.plugins.auto_topics")
 
@@ -42,6 +43,20 @@ def register(ctx) -> None:
         decision = badge_registry.pop(session_id)
         if decision is None:
             return None
+        try:
+            if session_id and hasattr(ctx, "emit_to_session"):
+                ctx.emit_to_session(
+                    session_id,
+                    "routed",
+                    {
+                        "action": decision.action,
+                        "topic_id": decision.topic_id,
+                        "topic_title": decision.topic_title,
+                        "method": decision.method,
+                    },
+                )
+        except Exception:
+            pass
         verbose = engine.get_store().is_verbose()
         footer = format_routing_badge(decision, verbose=verbose)
         if not footer:
@@ -52,3 +67,7 @@ def register(ctx) -> None:
 
     # 4. Conflict-free slash commands (/topics, /move, /back, /pin, /unpin, /merge, /rename).
     register_commands(ctx, lambda: engine)
+
+    # 5. Gateway JSON-RPC methods for desktop/plugin.js (plugin.auto-topics.*).
+    if hasattr(ctx, "register_rpc"):
+        register_rpc_methods(ctx, lambda: engine)

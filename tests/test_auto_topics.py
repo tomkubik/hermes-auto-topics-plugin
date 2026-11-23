@@ -41,6 +41,7 @@ store_mod = _load("store")
 router_mod = _load("router")
 engine_mod = _load("engine")
 commands_mod = _load("commands")
+rpc_mod = _load("rpc")
 
 
 class FakeEmbedder:
@@ -290,3 +291,53 @@ def test_slash_commands_flow(tmp_path):
     assert store.get_topic(t2.id).title == "Italian Food"
     assert "llm" in registered["topics"]("mode llm")
     assert store.get_mode() == "llm"
+
+
+def test_desktop_rpc_methods(tmp_path):
+    engine = engine_mod.AutoTopicsEngine(
+        db_path=tmp_path / "topics.db",
+        embedder=FakeEmbedder(),
+        llm_getter=lambda: FakeLLM(title="Topic A"),
+    )
+    methods: dict[str, Any] = {}
+
+    class FakeCtx:
+        def register_rpc(self, name, handler):
+            methods[name] = handler
+
+    rpc_mod.register_rpc_methods(FakeCtx(), lambda: engine)
+    assert set(methods) == {"list", "switch", "pin", "set_mode", "turns", "delete"}
+
+    store = engine.get_store()
+    t1 = store.create_topic("Robotics")
+    t2 = store.create_topic("Cooking")
+    store.append_turn(
+        t1.id, session_id="s1", user_text="servo torque?", assistant_text="Use 20kg-cm.",
+        messages=[
+            {"role": "user", "content": "servo torque?"},
+            {"role": "assistant", "content": "Use 20kg-cm."},
+        ],
+    )
+
+    listed = methods["list"]({})
+    assert len(listed["topics"]) == 2
+
+    switched = methods["switch"]({"topic_id": t1.id})
+    assert switched["ok"] is True
+    assert switched["active_topic_id"] == t1.id
+
+    pinned = methods["pin"]({"topic_id": t1.id})
+    assert pinned["pinned"] is True
+    assert pinned["pinned_topic_id"] == t1.id
+
+    turns = methods["turns"]({"topic_id": t1.id, "limit": 5})
+    assert turns["ok"] is True
+    assert turns["turns"][0]["user"] == "servo torque?"
+    assert turns["turns"][0]["assistant"] == "Use 20kg-cm."
+
+    mode_res = methods["set_mode"]({"mode": "llm"})
+    assert mode_res["mode"] == "llm"
+
+    del_res = methods["delete"]({"topic_id": t2.id})
+    assert del_res["ok"] is True
+    assert len(del_res["topics"]) == 1
