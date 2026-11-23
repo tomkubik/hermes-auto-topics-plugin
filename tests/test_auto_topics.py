@@ -1,0 +1,292 @@
+"""Unit and integration tests for the Auto-Topics Hermes plugin."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import types
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Optional
+
+import pytest
+
+# Make Hermes core importable when running standalone pytest
+HERMES_ROOT = Path(__file__).resolve().parents[3] / ".hermes" / "hermes-agent"
+if HERMES_ROOT.exists() and str(HERMES_ROOT) not in sys.path:
+    sys.path.insert(0, str(HERMES_ROOT))
+
+# Load plugin as a package so relative imports work cleanly
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+PKG_NAME = "auto_topics_plugin"
+if PKG_NAME not in sys.modules:
+    pkg = types.ModuleType(PKG_NAME)
+    pkg.__path__ = [str(PLUGIN_DIR)]
+    sys.modules[PKG_NAME] = pkg
+
+
+def _load(mod: str):
+    full = f"{PKG_NAME}.{mod}"
+    if full in sys.modules:
+        return sys.modules[full]
+    spec = importlib.util.spec_from_file_location(full, PLUGIN_DIR / f"{mod}.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[full] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+store_mod = _load("store")
+router_mod = _load("router")
+engine_mod = _load("engine")
+commands_mod = _load("commands")
+
+
+class FakeEmbedder:
+    """Deterministic keyword-based vector embedder for fast, repeatable tests."""
+
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+        self.calls: list[str] = []
+
+    @property
+    def is_available(self) -> bool:
+        return not self.fail
+
+    @property
+    def status_text(self) -> str:
+        return "fake-ready" if not self.fail else "unavailable"
+
+    def embed(self, text: str) -> Optional[list[float]]:
+        if self.fail:
+            return None
+        self.calls.append(text)
+        t = text.lower()
+        # 4 orthogonal dimensions: [robotics, cooking, networking, ambiguous]
+        v = [0.0, 0.0, 0.0, 0.1]
+        if any(w in t for w in ("robot", "servo", "motor", "arduino", "max")):
+            v[0] = 1.0
+        if any(w in t for w in ("pasta", "recipe", "dinner", "garlic", "cook")):
+            v[1] = 1.0
+        if any(w in t for w in ("router", "vlan", "ethernet", "switch", "wifi")):
+            v[2] = 1.0
+        if v[:3] == [0.0, 0.0, 0.0]:
+            # Ambiguous vector with moderate similarity (~0.5) to robotics
+            v = [0.5, 0.0, 0.0, 0.866]
+        return v
+
+
+class FakeLLM:
+    def __init__(self, parsed: Optional[dict[str, Any]] = None, title: str = "Generated Title", should_raise: bool = False):
+        self.parsed = parsed
+        self.title = title
+        self.should_raise = should_raise
+        self.structured_calls: list[dict[str, Any]] = []
+        self.complete_calls: list[dict[str, Any]] = []
+
+    def complete(self, **kwargs):
+        self.complete_calls.append(kwargs)
+        if self.should_raise:
+            raise RuntimeError("boom")
+        return SimpleNamespace(text=self.title)
+
+    def complete_structured(self, **kwargs):
+        self.structured_calls.append(kwargs)
+        if self.should_raise:
+            raise RuntimeError("boom")
+        return SimpleNamespace(parsed=self.parsed, text=str(self.parsed))
+
+
+def test_store_crud_move_and_merge(tmp_path):
+    store = store_mod.TopicStore(tmp_path / "topics.db")
+    t1 = store.create_topic("Robotics", centroid=[1.0, 0.0, 0.0])
+    t2 = store.create_topic("Cooking", centroid=[0.0, 1.0, 0.0])
+
+    turn = store.append_turn(
+        t1.id,
+        session_id="s1",
+        user_text="How do I make pesto pasta?",
+        assistant_text="Blend basil, pine nuts, garlic, parmesan, and olive oil.",
+        messages=[
+            {"role": "user", "content": "How do I make pesto pasta?"},
+            {"role": "assistant", "content": "Blend basil, pine nuts, garlic, parmesan, and olive oil."},
+        ],
+        embedding=[0.0, 1.0, 0.0],
+    )
+    assert store.get_topic(t1.id).turn_count == 1
+    assert store.get_topic(t2.id).turn_count == 0
+
+    moved = store.move_turn(turn.id, t2.id)
+    assert moved == (t1.id, t2.id)
+    assert store.get_topic(t1.id).turn_count == 0
+    assert store.get_topic(t2.id).turn_count == 1
+    assert store.resolve_topic_ref("cook").id == t2.id
+
+    assert store.merge_topics(t1.id, t2.id) is True
+    assert store.get_topic(t1.id) is None
+    assert store.get_topic(t2.id).turn_count == 1
+
+
+def test_three_tier_routing_embeddings_and_llm_tiebreaker(tmp_path):
+    store = store_mod.TopicStore(tmp_path / "topics.db")
+    embedder = FakeEmbedder()
+    llm = FakeLLM(title="Fighting Robots")
+    router = router_mod.TopicRouter(store, embedder, llm_getter=lambda: llm)
+
+    # 1. Bootstrap first topic
+    d1 = router.route("Let's plan Max's fighting robot chassis and servo motors.")
+    assert d1.action == "new"
+    assert d1.method == "bootstrap"
+    assert d1.topic_title == "Fighting Robots"
+    store.append_turn(
+        d1.topic_id, session_id="s1", user_text="robot", assistant_text="ok",
+        messages=[{"role": "user", "content": "robot"}, {"role": "assistant", "content": "ok"}],
+        embedding=d1.embedding,
+    )
+    store.set_active_topic_id(d1.topic_id)
+
+    # 2. Short continuation sticks via Tier 0 heuristic (0 LLM calls)
+    before_llm = len(llm.structured_calls)
+    d2 = router.route("yes make it bigger")
+    assert d2.action == "continue"
+    assert d2.method == "heuristic"
+    assert d2.topic_id == d1.topic_id
+    assert len(llm.structured_calls) == before_llm
+
+    # 3. Clearly unrelated topic creates new topic via Tier 1 embeddings (0 structured LLM calls)
+    llm.title = "Dinner Recipes"
+    d3 = router.route("Give me a quick weeknight garlic pasta recipe for dinner tonight.")
+    assert d3.action == "new"
+    assert d3.method == "embedding"
+    assert d3.topic_id != d1.topic_id
+    store.append_turn(
+        d3.topic_id, session_id="s1", user_text="pasta", assistant_text="boil",
+        messages=[{"role": "user", "content": "pasta"}, {"role": "assistant", "content": "boil"}],
+        embedding=d3.embedding,
+    )
+    store.set_active_topic_id(d3.topic_id)
+
+    # 4. Clear switch back to robotics via Tier 1 embeddings (0 structured LLM calls)
+    d4 = router.route("Actually let's check what brushless motor and servo torque Max needs for the robot.")
+    assert d4.action == "switch"
+    assert d4.method == "embedding"
+    assert d4.topic_id == d1.topic_id
+    assert len(llm.structured_calls) == 0
+    store.set_active_topic_id(d4.topic_id)
+
+    # 5. Ambiguous message falls through to Tier 2 ctx.llm.complete_structured
+    llm.parsed = {"action": "switch", "topic_id": d3.topic_id, "title": ""}
+    d5 = router.route("Can you remind me what temperature we talked about setting earlier today?")
+    assert d5.action == "switch"
+    assert d5.method == "llm"
+    assert d5.topic_id == d3.topic_id
+    assert len(llm.structured_calls) == 1
+    assert llm.structured_calls[0]["task"] == router_mod.AUX_TASK_KEY
+
+
+def test_engine_select_context_tool_loop_and_clone(tmp_path):
+    embedder = FakeEmbedder()
+    llm = FakeLLM(title="Home Network")
+    engine = engine_mod.AutoTopicsEngine(
+        db_path=tmp_path / "topics.db",
+        embedder=embedder,
+        llm_getter=lambda: llm,
+    )
+    engine.on_session_start("sess_1")
+
+    # Turn 1: Networking
+    sys_msg = {"role": "system", "content": "You are Hermes."}
+    req1 = [sys_msg, {"role": "user", "content": "Help me configure VLANs on my ethernet switch and router."}]
+    sel1 = engine.select_context(req1)
+    assert sel1 is not None
+    assert sel1[0]["role"] == "system"
+    assert sel1[-1]["role"] == "user"
+
+    # Simulate tool loop iteration 2 within the SAME turn — must keep in-flight tool messages!
+    req1_iter2 = [
+        sys_msg,
+        {"role": "user", "content": "Help me configure VLANs on my ethernet switch and router."},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    sel1_iter2 = engine.select_context(req1_iter2)
+    assert sel1_iter2 is not None
+    assert len(sel1_iter2) == 4
+    assert sel1_iter2[-1]["role"] == "tool"
+
+    # Complete turn 1 (with routing footer that should be stripped before storing)
+    engine.on_turn_complete([
+        *req1,
+        {"role": "assistant", "content": "Set VLAN 10 for LAN.\n\n---\n*✦ New topic: **Home Network***"},
+    ])
+
+    # Turn 2: Completely different topic (Cooking) — networking history must NOT leak into Cooking!
+    llm.title = "Garlic Pasta"
+    req2 = [
+        sys_msg,
+        {"role": "user", "content": "Help me configure VLANs on my ethernet switch and router."},
+        {"role": "assistant", "content": "Set VLAN 10 for LAN."},
+        {"role": "user", "content": "Completely unrelated: give me a fast garlic pasta recipe for dinner."},
+    ]
+    sel2 = engine.select_context(req2)
+    assert sel2 is not None
+    # Only system + new cooking user prompt (VLAN history isolated out!)
+    assert len(sel2) == 2
+    assert "pasta" in sel2[-1]["content"]
+    engine.on_turn_complete([*sel2, {"role": "assistant", "content": "Saute garlic in olive oil."}])
+
+    # Turn 3: Jump back to Networking — VLAN history MUST come back, pasta must disappear!
+    req3 = [
+        sys_msg,
+        {"role": "user", "content": "Give me a fast garlic pasta recipe."},
+        {"role": "assistant", "content": "Saute garlic in olive oil."},
+        {"role": "user", "content": "Back to the ethernet router: should VLAN 20 be for IoT devices?"},
+    ]
+    sel3 = engine.select_context(req3)
+    assert sel3 is not None
+    joined = " ".join(m.get("content", "") for m in sel3)
+    assert "VLAN 10" in joined
+    assert "garlic" not in joined
+
+    # clone_for_agent works without deepcopy failure
+    cloned = engine.clone_for_agent()
+    assert cloned is not engine
+    assert cloned.name == "auto-topics"
+    assert cloned.get_store().list_topics()
+
+
+def test_slash_commands_flow(tmp_path):
+    engine = engine_mod.AutoTopicsEngine(
+        db_path=tmp_path / "topics.db",
+        embedder=FakeEmbedder(),
+        llm_getter=lambda: FakeLLM(title="Topic A"),
+    )
+    registered: dict[str, Any] = {}
+
+    class FakeCtx:
+        def register_command(self, name, handler, **_kwargs):
+            registered[name] = handler
+
+    commands_mod.register_commands(FakeCtx(), lambda: engine)
+    assert set(registered) == {"topics", "move", "back", "pin", "unpin", "merge", "rename"}
+
+    store = engine.get_store()
+    t1 = store.create_topic("Robotics")
+    t2 = store.create_topic("Cooking")
+    store.append_turn(
+        t1.id, session_id="s1", user_text="pasta", assistant_text="boil",
+        messages=[{"role": "user", "content": "pasta"}, {"role": "assistant", "content": "boil"}],
+    )
+    store.set_active_topic_id(t1.id)
+
+    assert "Robotics" in registered["topics"]("")
+    assert "Cooking" in registered["move"]("Cooking")
+    assert store.get_topic(t2.id).turn_count == 1
+    assert "Pinned" in registered["pin"]("")
+    assert store.get_pinned_topic_id() == t2.id
+    assert "Unpinned" in registered["unpin"]("")
+    assert "Renamed" in registered["rename"]("Italian Food")
+    assert store.get_topic(t2.id).title == "Italian Food"
+    assert "llm" in registered["topics"]("mode llm")
+    assert store.get_mode() == "llm"

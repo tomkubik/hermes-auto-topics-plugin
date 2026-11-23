@@ -1,0 +1,11 @@
+name: auto-topics
+version: 0.1.0
+author: tomkubik
+description: >
+  Sessionless Hermes: automatically routes every message into the right ongoing
+  conversation topic (or starts a new one) using local CPU ONNX embeddings with
+  fast auxiliary LLM fallback, swapping per-request context cleanly via
+  ContextEngine.select_context().
+requires_hermes: ">=0.22.0"
+provides_hooks:
+  - transform_llm_output
