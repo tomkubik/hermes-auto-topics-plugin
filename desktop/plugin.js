@@ -1,6 +1,7 @@
 /**
  * Auto-Topics Desktop UI plugin for Hermes Agent.
- * Renders a clickable Topics pane + status bar indicator over plugin.auto-topics.* RPC.
+ * Renders a crisp Topics header list in the sidebar; clicking any topic opens
+ * all of its messages right inside the sidebar and activates that topic.
  */
 import { useState, useEffect } from 'react';
 import { jsx, jsxs } from 'react/jsx-runtime';
@@ -20,17 +21,276 @@ import {
 
 const QUERY_KEY = ['auto-topics', 'list'];
 const MODES = ['hybrid', 'llm', 'off'];
+const PREVIEW_LIMIT = 360;
+
+let _restClient = null;
+let _preferRest = false;
+
+async function callBackend(method, params = {}) {
+  const tryRest = async () => {
+    if (typeof _restClient !== 'function') {
+      throw new Error('Auto-Topics REST client unavailable');
+    }
+    if (method === 'list') {
+      return _restClient('/list', { method: 'GET' });
+    }
+    return _restClient(`/${method}`, { method: 'POST', body: params });
+  };
+
+  if (_preferRest && typeof _restClient === 'function') {
+    try {
+      return await tryRest();
+    } catch (_restErr) {
+      _preferRest = false;
+    }
+  }
+
+  try {
+    return await host.request(`plugin.auto-topics.${method}`, params);
+  } catch (rpcErr) {
+    if (typeof _restClient === 'function') {
+      const res = await tryRest();
+      _preferRest = true;
+      return res;
+    }
+    throw rpcErr;
+  }
+}
+
+function MessageCard({ role, text, age }) {
+  const [expanded, setExpanded] = useState(false);
+  const content = (text || '').trim();
+  if (!content) return null;
+
+  const isUser = role === 'user';
+  const isLong = content.length > PREVIEW_LIMIT;
+  const shown = isLong && !expanded ? `${content.slice(0, PREVIEW_LIMIT).trimEnd()}…` : content;
+
+  return jsxs('div', {
+    style: {
+      borderRadius: '6px',
+      border: '1px solid var(--ui-stroke-secondary)',
+      borderLeft: isUser
+        ? '3px solid var(--ui-accent)'
+        : '1px solid var(--ui-stroke-secondary)',
+      padding: '8px 10px',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '4px',
+    },
+    children: [
+      jsxs('div', {
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '6px',
+          fontSize: '10px',
+          fontWeight: 600,
+          textTransform: 'uppercase',
+          letterSpacing: '0.04em',
+          color: isUser ? 'var(--ui-accent)' : 'var(--ui-text-secondary)',
+        },
+        children: [
+          jsx('span', { children: isUser ? 'You' : 'Hermes' }),
+          age
+            ? jsx('span', {
+                style: {
+                  fontWeight: 400,
+                  textTransform: 'none',
+                  letterSpacing: 'normal',
+                  color: 'var(--ui-text-quaternary)',
+                },
+                children: age,
+              })
+            : null,
+        ],
+      }),
+      jsx('div', {
+        style: {
+          fontSize: '12px',
+          lineHeight: '1.45',
+          whiteSpace: 'pre-wrap',
+          wordBreak: 'break-word',
+          color: isUser ? 'var(--ui-text-primary)' : 'var(--ui-text-secondary)',
+        },
+        children: shown,
+      }),
+      isLong
+        ? jsx('button', {
+            type: 'button',
+            onClick: () => setExpanded((prev) => !prev),
+            style: {
+              all: 'unset',
+              cursor: 'pointer',
+              alignSelf: 'flex-start',
+              fontSize: '11px',
+              color: 'var(--ui-accent)',
+              marginTop: '2px',
+            },
+            children: expanded ? 'Show less' : 'Show full message',
+          })
+        : null,
+    ],
+  });
+}
+
+function TopicMessagesView({ topic, onBack, onTogglePin }) {
+  const turnsQuery = useQuery({
+    queryKey: ['auto-topics', 'turns', topic.id],
+    queryFn: () => callBackend('turns', { topic_id: topic.id, limit: 200 }),
+    enabled: Boolean(topic && topic.id),
+    refetchInterval: 5000,
+  });
+
+  const turns = (turnsQuery.data && Array.isArray(turnsQuery.data.turns))
+    ? turnsQuery.data.turns
+    : [];
+  const count = turns.length || topic.turn_count || 0;
+
+  return jsxs('div', {
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      height: '100%',
+      minHeight: 0,
+      gap: '8px',
+    },
+    children: [
+      jsxs('div', {
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '6px',
+          paddingBottom: '6px',
+          borderBottom: '1px solid var(--ui-stroke-secondary)',
+        },
+        children: [
+          jsx(Button, {
+            size: 'sm',
+            variant: 'ghost',
+            onClick: onBack,
+            children: '← Topics',
+          }),
+          jsx(Button, {
+            size: 'sm',
+            variant: topic.pinned ? 'secondary' : 'ghost',
+            onClick: () => onTogglePin(topic.id),
+            title: topic.pinned ? 'Unpin topic' : 'Pin routing to this topic',
+            children: topic.pinned ? 'Pinned' : 'Pin',
+          }),
+        ],
+      }),
+
+      jsxs('div', {
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '4px',
+          paddingBottom: '6px',
+          borderBottom: '1px solid var(--ui-stroke-secondary)',
+        },
+        children: [
+          jsxs('div', {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+            },
+            children: [
+              jsx(StatusDot, { status: topic.active ? 'active' : 'idle' }),
+              jsx('h3', {
+                style: {
+                  margin: 0,
+                  fontSize: '14px',
+                  fontWeight: 700,
+                  lineHeight: '1.25',
+                  color: 'var(--ui-text-primary)',
+                },
+                children: topic.title,
+              }),
+            ],
+          }),
+          jsxs('div', {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontSize: '11px',
+              color: 'var(--ui-text-secondary)',
+            },
+            children: [
+              jsx('span', { children: `${count} ${count === 1 ? 'exchange' : 'exchanges'}` }),
+              topic.active
+                ? jsx(Badge, { variant: 'secondary', children: 'Active' })
+                : null,
+            ],
+          }),
+        ],
+      }),
+
+      turnsQuery.isLoading && turns.length === 0
+        ? jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '12px' },
+            children: [jsx(GlyphSpinner, {}), jsx('span', { children: 'Loading messages…' })],
+          })
+        : turns.length === 0
+          ? jsx(EmptyState, {
+              title: 'No messages yet',
+              description: 'Messages routed to this topic will appear here.',
+            })
+          : jsx(ScrollArea, {
+              style: { flex: 1, minHeight: 0 },
+              children: jsx('div', {
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '10px',
+                  paddingRight: '4px',
+                },
+                children: turns.map((turn, idx) =>
+                  jsxs('div', {
+                    key: turn.id || idx,
+                    style: {
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px',
+                    },
+                    children: [
+                      jsx(MessageCard, {
+                        role: 'user',
+                        text: turn.user,
+                        age: turn.age || '',
+                      }),
+                      turn.assistant
+                        ? jsx(MessageCard, {
+                            role: 'assistant',
+                            text: turn.assistant,
+                            age: '',
+                          })
+                        : null,
+                    ],
+                  })
+                ),
+              }),
+            }),
+    ],
+  });
+}
 
 function AutoTopicsPane() {
   const queryClient = useQueryClient();
-  const [selectedId, setSelectedId] = useState(null);
+  const [viewingId, setViewingId] = useState(null);
 
   useEffect(() => {
     const offRouted = host.onEvent('plugin.auto-topics.routed', () => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEY });
+      queryClient.invalidateQueries({ queryKey: ['auto-topics', 'turns'] });
     });
     const offDone = host.onEvent('message.complete', () => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEY });
+      queryClient.invalidateQueries({ queryKey: ['auto-topics', 'turns'] });
     });
     return () => {
       if (typeof offRouted === 'function') offRouted();
@@ -40,38 +300,26 @@ function AutoTopicsPane() {
 
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: QUERY_KEY,
-    queryFn: () => host.request('plugin.auto-topics.list', {}),
+    queryFn: () => callBackend('list', {}),
     refetchInterval: 5000,
   });
 
-  const turnsQuery = useQuery({
-    queryKey: ['auto-topics', 'turns', selectedId],
-    queryFn: () => host.request('plugin.auto-topics.turns', { topic_id: selectedId, limit: 8 }),
-    enabled: Boolean(selectedId),
-  });
-
   const switchMut = useMutation({
-    mutationFn: (topicId) => host.request('plugin.auto-topics.switch', { topic_id: topicId }),
+    mutationFn: (topicId) => callBackend('switch', { topic_id: topicId }),
     onSuccess: (res) => {
       queryClient.setQueryData(QUERY_KEY, res);
-      if (res && res.switched_to) {
-        host.notify({
-          kind: 'info',
-          message: `Active topic: ${res.switched_to} (next message continues it)`,
-        });
-      }
     },
   });
 
   const pinMut = useMutation({
-    mutationFn: (topicId) => host.request('plugin.auto-topics.pin', { topic_id: topicId }),
+    mutationFn: (topicId) => callBackend('pin', { topic_id: topicId }),
     onSuccess: (res) => {
       queryClient.setQueryData(QUERY_KEY, res);
     },
   });
 
   const modeMut = useMutation({
-    mutationFn: (nextMode) => host.request('plugin.auto-topics.set_mode', { mode: nextMode }),
+    mutationFn: (nextMode) => callBackend('set_mode', { mode: nextMode }),
     onSuccess: (res) => {
       queryClient.setQueryData(QUERY_KEY, res);
     },
@@ -79,6 +327,7 @@ function AutoTopicsPane() {
 
   const topics = (data && Array.isArray(data.topics)) ? data.topics : [];
   const mode = (data && data.mode) || 'hybrid';
+  const viewingTopic = viewingId ? topics.find((t) => t.id === viewingId) : null;
 
   const cycleMode = () => {
     const idx = MODES.indexOf(mode);
@@ -86,8 +335,8 @@ function AutoTopicsPane() {
     modeMut.mutate(next);
   };
 
-  const handleSelect = (topic) => {
-    setSelectedId((prev) => (prev === topic.id ? null : topic.id));
+  const handleOpenTopic = (topic) => {
+    setViewingId(topic.id);
     if (!topic.active) {
       switchMut.mutate(topic.id);
     }
@@ -103,189 +352,196 @@ function AutoTopicsPane() {
       gap: '8px',
       fontSize: '12px',
     },
-    children: [
-      jsxs('div', {
-        style: {
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '6px',
-          paddingBottom: '6px',
-          borderBottom: '1px solid var(--ui-stroke-secondary)',
-        },
-        children: [
+    children: viewingTopic
+      ? [
+          jsx(TopicMessagesView, {
+            key: viewingTopic.id,
+            topic: viewingTopic,
+            onBack: () => setViewingId(null),
+            onTogglePin: (id) => pinMut.mutate(id),
+          }),
+        ]
+      : [
           jsxs('div', {
-            style: { display: 'flex', alignItems: 'center', gap: '6px' },
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '6px',
+              paddingBottom: '6px',
+              borderBottom: '1px solid var(--ui-stroke-secondary)',
+            },
             children: [
-              jsx('span', { style: { fontWeight: 600 }, children: 'Auto-Topics' }),
-              jsx(Badge, {
-                variant: 'secondary',
-                onClick: cycleMode,
-                style: { cursor: 'pointer' },
-                title: 'Click to cycle routing mode (hybrid / llm / off)',
-                children: mode,
+              jsxs('div', {
+                style: { display: 'flex', alignItems: 'center', gap: '6px' },
+                children: [
+                  jsx('span', {
+                    style: { fontSize: '13px', fontWeight: 700 },
+                    children: 'Topics',
+                  }),
+                  topics.length > 0
+                    ? jsx(Badge, { variant: 'secondary', children: String(topics.length) })
+                    : null,
+                  jsx(Badge, {
+                    variant: 'secondary',
+                    onClick: cycleMode,
+                    style: { cursor: 'pointer' },
+                    title: 'Click to cycle routing mode (hybrid / llm / off)',
+                    children: mode,
+                  }),
+                ],
+              }),
+              jsx(Button, {
+                size: 'sm',
+                variant: 'ghost',
+                onClick: () => refetch(),
+                title: 'Refresh topics',
+                children: '↻',
               }),
             ],
           }),
-          jsx(Button, {
-            size: 'sm',
-            variant: 'ghost',
-            onClick: () => refetch(),
-            children: 'Refresh',
-          }),
-        ],
-      }),
 
-      isLoading && !data
-        ? jsxs('div', {
-            style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '12px' },
-            children: [jsx(GlyphSpinner, {}), jsx('span', { children: 'Loading topics…' })],
-          })
-        : isError
-          ? jsx(EmptyState, {
-              title: 'Auto-Topics backend not reachable',
-              description: 'Enable the auto-topics plugin and restart the gateway.',
-            })
-          : topics.length === 0
-            ? jsx(EmptyState, {
-                title: 'No topics yet',
-                description: 'Chat normally — Hermes will sort messages into topics here automatically.',
+          isLoading && !data
+            ? jsxs('div', {
+                style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '12px' },
+                children: [jsx(GlyphSpinner, {}), jsx('span', { children: 'Loading topics…' })],
               })
-            : jsx(ScrollArea, {
-                style: { flex: 1, minHeight: 0 },
-                children: jsx('div', {
-                  style: { display: 'flex', flexDirection: 'column', gap: '4px' },
-                  children: topics.map((topic) => {
-                    const expanded = selectedId === topic.id;
-                    return jsxs('div', {
-                      key: topic.id,
+            : isError
+              ? jsx(EmptyState, {
+                  title: 'Auto-Topics backend not reachable',
+                  description: 'Enable the auto-topics plugin and restart the gateway.',
+                })
+              : topics.length === 0
+                ? jsx(EmptyState, {
+                    title: 'No topics yet',
+                    description: 'Chat normally — Hermes will group messages into topics here automatically.',
+                  })
+                : jsx(ScrollArea, {
+                    style: { flex: 1, minHeight: 0 },
+                    children: jsx('div', {
                       style: {
-                        borderRadius: '6px',
-                        border: topic.active
-                          ? '1px solid var(--ui-accent)'
-                          : '1px solid var(--ui-stroke-secondary)',
-                        padding: '8px',
                         display: 'flex',
                         flexDirection: 'column',
-                        gap: '4px',
+                        gap: '6px',
+                        paddingRight: '4px',
                       },
-                      children: [
+                      children: topics.map((topic) =>
                         jsxs('div', {
+                          key: topic.id,
                           style: {
+                            borderRadius: '8px',
+                            border: topic.active
+                              ? '1px solid var(--ui-accent)'
+                              : '1px solid var(--ui-stroke-secondary)',
+                            padding: '10px',
                             display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
+                            flexDirection: 'column',
                             gap: '6px',
                           },
                           children: [
                             jsxs('button', {
                               type: 'button',
-                              onClick: () => handleSelect(topic),
+                              onClick: () => handleOpenTopic(topic),
                               style: {
                                 all: 'unset',
                                 cursor: 'pointer',
                                 display: 'flex',
                                 alignItems: 'center',
-                                gap: '6px',
-                                flex: 1,
-                                minWidth: 0,
-                                fontWeight: topic.active ? 600 : 500,
+                                justifyContent: 'space-between',
+                                gap: '8px',
+                                width: '100%',
                               },
                               children: [
-                                jsx(StatusDot, {
-                                  status: topic.active ? 'active' : 'idle',
+                                jsxs('div', {
+                                  style: {
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '7px',
+                                    minWidth: 0,
+                                    flex: 1,
+                                  },
+                                  children: [
+                                    jsx(StatusDot, {
+                                      status: topic.active ? 'active' : 'idle',
+                                    }),
+                                    jsx('span', {
+                                      style: {
+                                        fontSize: '13px',
+                                        fontWeight: 600,
+                                        color: 'var(--ui-text-primary)',
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                      },
+                                      title: topic.title,
+                                      children: topic.title,
+                                    }),
+                                  ],
                                 }),
                                 jsx('span', {
                                   style: {
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap',
+                                    color: 'var(--ui-text-quaternary)',
+                                    fontSize: '14px',
+                                    lineHeight: 1,
+                                    flexShrink: 0,
                                   },
-                                  children: topic.title,
+                                  children: '›',
                                 }),
                               ],
                             }),
-                            jsx(Button, {
-                              size: 'sm',
-                              variant: topic.pinned ? 'secondary' : 'ghost',
-                              onClick: () => pinMut.mutate(topic.id),
-                              title: topic.pinned ? 'Unpin topic' : 'Pin routing to this topic',
-                              children: topic.pinned ? 'Pinned' : 'Pin',
-                            }),
-                          ],
-                        }),
-                        jsxs('div', {
-                          style: {
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            color: 'var(--ui-text-secondary)',
-                            fontSize: '11px',
-                          },
-                          children: [
-                            jsx('span', {
-                              children: `${topic.turn_count} ${topic.turn_count === 1 ? 'turn' : 'turns'}`,
-                            }),
-                            jsx('span', { children: topic.age }),
-                          ],
-                        }),
-                        expanded
-                          ? jsx('div', {
+                            jsxs('div', {
                               style: {
-                                marginTop: '6px',
-                                paddingTop: '6px',
-                                borderTop: '1px solid var(--ui-stroke-secondary)',
                                 display: 'flex',
-                                flexDirection: 'column',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
                                 gap: '6px',
+                                paddingLeft: '14px',
+                                color: 'var(--ui-text-secondary)',
                                 fontSize: '11px',
                               },
-                              children: turnsQuery.isLoading
-                                ? jsx('span', {
-                                    style: { color: 'var(--ui-text-secondary)' },
-                                    children: 'Loading turns…',
-                                  })
-                                : ((turnsQuery.data && turnsQuery.data.turns) || []).length === 0
-                                  ? jsx('span', {
-                                      style: { color: 'var(--ui-text-secondary)' },
-                                      children: 'No turns stored yet.',
-                                    })
-                                  : turnsQuery.data.turns.map((turn, idx) =>
-                                      jsxs('div', {
-                                        key: idx,
-                                        style: {
-                                          display: 'flex',
-                                          flexDirection: 'column',
-                                          gap: '2px',
-                                        },
-                                        children: [
-                                          jsx('div', {
-                                            style: { fontWeight: 500 },
-                                            children: `You: ${turn.user}`,
-                                          }),
-                                          turn.assistant
-                                            ? jsx('div', {
-                                                style: { color: 'var(--ui-text-secondary)' },
-                                                children: `Hermes: ${turn.assistant}`,
-                                              })
-                                            : null,
-                                        ],
-                                      })
-                                    ),
-                            })
-                          : null,
-                      ],
-                    });
+                              children: [
+                                jsxs('div', {
+                                  style: {
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '6px',
+                                  },
+                                  children: [
+                                    jsx('span', {
+                                      children: `${topic.turn_count} ${topic.turn_count === 1 ? 'exchange' : 'exchanges'}`,
+                                    }),
+                                    jsx('span', {
+                                      style: { color: 'var(--ui-text-quaternary)' },
+                                      children: '·',
+                                    }),
+                                    jsx('span', { children: topic.age }),
+                                  ],
+                                }),
+                                jsx(Button, {
+                                  size: 'sm',
+                                  variant: topic.pinned ? 'secondary' : 'ghost',
+                                  onClick: (e) => {
+                                    e.stopPropagation();
+                                    pinMut.mutate(topic.id);
+                                  },
+                                  title: topic.pinned ? 'Unpin topic' : 'Pin routing to this topic',
+                                  children: topic.pinned ? 'Pinned' : 'Pin',
+                                }),
+                              ],
+                            }),
+                          ],
+                        })
+                      ),
+                    }),
                   }),
-                }),
-              }),
-    ],
+        ],
   });
 }
 
 function AutoTopicsStatusChip() {
   const { data } = useQuery({
     queryKey: QUERY_KEY,
-    queryFn: () => host.request('plugin.auto-topics.list', {}),
+    queryFn: () => callBackend('list', {}),
     refetchInterval: 5000,
   });
 
@@ -308,11 +564,20 @@ export default {
   id: 'auto-topics',
   name: 'Auto-Topics',
   register(ctx) {
+    _restClient = typeof ctx.rest === 'function' ? ctx.rest.bind(ctx) : null;
+    _preferRest = false;
+
     ctx.register({
       id: 'auto-topics-pane',
       area: 'panes',
       title: 'Auto-Topics',
-      data: { placement: 'left', width: '280px' },
+      data: {
+        placement: 'left',
+        width: '280px',
+        collapsible: true,
+        hideOnly: true,
+        dock: { pane: 'sessions', pos: 'center' },
+      },
       render: () => jsx(AutoTopicsPane, {}),
     });
 
@@ -328,7 +593,7 @@ export default {
       area: PALETTE_AREA,
       data: {
         title: 'Auto-Topics: Refresh Topics',
-        run: () => host.request('plugin.auto-topics.list', {}),
+        run: () => callBackend('list', {}),
       },
     });
   },

@@ -78,24 +78,43 @@ def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> 
         engine = engine_getter()
         store = engine.get_store()
         topic_id = str((params or {}).get("topic_id") or "").strip()
-        limit = max(1, min(50, int((params or {}).get("limit") or 12)))
+        limit = max(1, min(200, int((params or {}).get("limit") or 100)))
         topic = store.get_topic(topic_id) if topic_id else None
         if topic is None:
             return {"ok": False, "error": f"Topic not found: {topic_id}", "turns": []}
-        msgs = store.get_topic_messages(topic.id, max_turns=limit)
-        turns: list[dict[str, str]] = []
-        i = 0
-        while i < len(msgs):
-            role = msgs[i].get("role")
-            if role == "user":
-                user_text = str(msgs[i].get("content") or "")
-                assistant_text = ""
-                if i + 1 < len(msgs) and msgs[i + 1].get("role") == "assistant":
-                    assistant_text = str(msgs[i + 1].get("content") or "")
-                    i += 1
-                turns.append({"user": user_text[:280], "assistant": assistant_text[:360]})
-            i += 1
-        return {"ok": True, "topic_id": topic.id, "title": topic.title, "turns": turns}
+        rows = store.list_topic_turns(topic.id, limit=limit) if hasattr(store, "list_topic_turns") else []
+        if rows:
+            turns = [
+                {
+                    "id": r.id,
+                    "user": r.user_text[:4000],
+                    "assistant": r.assistant_text[:6000],
+                    "created_at": r.created_at,
+                    "age": format_age(r.created_at),
+                }
+                for r in rows
+            ]
+        else:
+            msgs = store.get_topic_messages(topic.id, max_turns=limit)
+            turns = []
+            i = 0
+            while i < len(msgs):
+                role = msgs[i].get("role")
+                if role == "user":
+                    user_text = str(msgs[i].get("content") or "")
+                    assistant_text = ""
+                    if i + 1 < len(msgs) and msgs[i + 1].get("role") == "assistant":
+                        assistant_text = str(msgs[i + 1].get("content") or "")
+                        i += 1
+                    turns.append({"user": user_text[:4000], "assistant": assistant_text[:6000], "age": ""})
+                i += 1
+        return {
+            "ok": True,
+            "topic_id": topic.id,
+            "title": topic.title,
+            "turn_count": topic.turn_count,
+            "turns": turns,
+        }
 
     def rpc_delete(params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         engine = engine_getter()

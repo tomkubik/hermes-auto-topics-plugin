@@ -369,6 +369,33 @@ class TopicStore:
             created_at=now,
         )
 
+    def list_topic_turns(self, topic_id: str, *, limit: int = 100) -> list[TurnRecord]:
+        """Return chronological TurnRecords for a topic (up to the most recent `limit` turns)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM turns WHERE topic_id = ? ORDER BY id DESC LIMIT ?",
+                (topic_id, limit),
+            ).fetchall()
+        out: list[TurnRecord] = []
+        for row in reversed(rows):
+            try:
+                msgs = json.loads(row["messages_json"])
+            except Exception:
+                msgs = []
+            out.append(
+                TurnRecord(
+                    id=int(row["id"]),
+                    topic_id=row["topic_id"],
+                    session_id=row["session_id"],
+                    user_text=row["user_text"],
+                    assistant_text=row["assistant_text"],
+                    messages=msgs if isinstance(msgs, list) else [],
+                    embedding=None,
+                    created_at=float(row["created_at"]),
+                )
+            )
+        return out
+
     def get_topic_messages(self, topic_id: str, *, max_turns: int = 24) -> list[dict[str, Any]]:
         """Return flattened OpenAI-format messages for the most recent turns in a topic."""
         with self._lock, self._connect() as conn:

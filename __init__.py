@@ -15,23 +15,40 @@ logger = logging.getLogger("hermes.plugins.auto_topics")
 def register(ctx) -> None:
     """Register the Auto-Topics ContextEngine, auxiliary task, output badge hook, and commands."""
     # 1. Dedicated auxiliary LLM task defaulting to the provider's fast/cheap model.
-    try:
-        ctx.register_auxiliary_task(
-            AUX_TASK_KEY,
-            display_name="Auto-Topics Router",
-            description=(
-                "Classifies ambiguous messages into conversation topics and generates "
-                "concise topic titles when local embeddings are uncertain."
-            ),
-            defaults={"prefer_fast_model": True, "timeout": 15},
-        )
-    except Exception as exc:
-        logger.warning("Auto-Topics: could not register auxiliary task: %s", exc)
+    if hasattr(ctx, "register_auxiliary_task"):
+        try:
+            ctx.register_auxiliary_task(
+                AUX_TASK_KEY,
+                display_name="Auto-Topics Router",
+                description=(
+                    "Classifies ambiguous messages into conversation topics and generates "
+                    "concise topic titles when local embeddings are uncertain."
+                ),
+                defaults={"prefer_fast_model": True, "timeout": 15},
+            )
+        except Exception as exc:
+            logger.warning("Auto-Topics: could not register auxiliary task: %s", exc)
 
     # 2. Shared badge registry + ContextEngine instance (cloned per agent via clone_for_agent).
     badge_registry = RoutingBadgeRegistry()
+    _fallback_llm = None
+
+    def _get_llm():
+        nonlocal _fallback_llm
+        llm = getattr(ctx, "llm", None)
+        if llm is not None:
+            return llm
+        if _fallback_llm is None:
+            try:
+                from agent.plugin_llm import PluginLlm
+                _fallback_llm = PluginLlm(plugin_id="auto-topics")
+            except Exception as exc:
+                logger.debug("Auto-Topics: PluginLlm fallback unavailable: %s", exc)
+                return None
+        return _fallback_llm
+
     engine = AutoTopicsEngine(
-        llm_getter=lambda: getattr(ctx, "llm", None),
+        llm_getter=_get_llm,
         badge_registry=badge_registry,
     )
     ctx.register_context_engine(engine)

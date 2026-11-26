@@ -17,9 +17,34 @@ AUX_TASK_KEY = "auto_topics_router"
 
 STICKY_WINDOW_SECONDS = 300.0  # 5 minutes
 HIGH_MATCH_THRESHOLD = 0.72
-NEW_TOPIC_THRESHOLD = 0.36
+NEW_TOPIC_THRESHOLD = 0.56
 MARGIN_THRESHOLD = 0.06
-FALLBACK_MATCH_THRESHOLD = 0.50
+FALLBACK_MATCH_THRESHOLD = 0.66
+
+_SYSTEM_BANNER_RE = re.compile(r"^\s*\[System:[^\]]*\]\s*", re.IGNORECASE)
+_INTERNAL_REVIEW_RE = re.compile(
+    r"^\s*Review the conversation above and\s+(update|consider saving)\b",
+    re.IGNORECASE,
+)
+
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+    "can", "could", "currently", "did", "do", "does", "for", "from", "get",
+    "got", "had", "has", "have", "help", "here", "hey", "hi", "hello", "how",
+    "i", "if", "in", "into", "is", "it", "its", "just", "let", "like", "me",
+    "my", "of", "on", "or", "our", "out", "please", "really", "should", "so",
+    "some", "still", "tell", "that", "the", "their", "them", "then", "there",
+    "these", "they", "this", "to", "us", "was", "we", "what", "when", "where",
+    "which", "who", "why", "will", "with", "would", "you", "your",
+})
+
+_ACRONYMS = frozenset({
+    "ai", "api", "cli", "cpu", "css", "db", "dns", "dom", "gif", "git", "gpu",
+    "html", "http", "https", "id", "ip", "js", "json", "lan", "llm", "mcp",
+    "nfd", "onnx", "os", "pc", "pci", "pcie", "pdf", "pr", "rpc", "sql",
+    "ssh", "ssl", "sudo", "ui", "uki", "ulp", "url", "usb", "ux", "vlan",
+    "vpn", "wifi", "ws", "yaml",
+})
 
 _CONTINUATION_RE = re.compile(
     r"^(yes|no|yep|nope|yeah|nah|ok|okay|sure|thanks|thank you|cool|nice|great|got it|"
@@ -42,7 +67,10 @@ _ROUTING_SCHEMA = {
         },
         "title": {
             "type": "string",
-            "description": "Short 2-5 word title when action is new; empty string otherwise.",
+            "description": (
+                "Crisp 2-4 word Title Case header when action is new "
+                "(e.g. 'Intel Ethernet Fix', 'Omarchy Typo Search'); empty string otherwise."
+            ),
         },
     },
     "required": ["action", "topic_id", "title"],
@@ -63,18 +91,75 @@ class RoutingDecision:
     embedding: Optional[list[float]] = None
 
 
+def clean_user_text(message: str) -> str:
+    """Strip transient Hermes [System: ...] banners from a user message."""
+    text = (message or "").strip()
+    while True:
+        stripped = _SYSTEM_BANNER_RE.sub("", text, count=1).strip()
+        if stripped == text:
+            break
+        text = stripped
+    return text
+
+
+def is_internal_system_prompt(message: str) -> bool:
+    """True for background Hermes skill/memory review prompts that should not be tracked as topics."""
+    text = clean_user_text(message)
+    if not text:
+        return True
+    if _INTERNAL_REVIEW_RE.match(text):
+        return True
+    return False
+
+
+def _format_header_word(word: str) -> str:
+    clean = word.strip(".,?!;:()[]\"'`")
+    if not clean:
+        return ""
+    if clean.lower() in _ACRONYMS:
+        return clean.upper()
+    if any(ch.isupper() for ch in clean[1:]):
+        return clean
+    return clean[0].upper() + clean[1:].lower()
+
+
+def sanitize_title(raw: str, *, max_words: int = 4) -> str:
+    """Normalize a topic title into a crisp 2-4 word header."""
+    text = re.sub(r"\s+", " ", (raw or "").strip()).strip("\"'`#*-: .?!")
+    if not text:
+        return "General Chat"
+    # Take only the first line if the model emitted extra lines.
+    text = text.splitlines()[0].strip()
+    words = [w for w in text.split() if w.strip(".,?!;:()[]\"'`")]
+    formatted = [_format_header_word(w) for w in words[:max_words]]
+    formatted = [w for w in formatted if w]
+    if not formatted:
+        return "General Chat"
+    title = " ".join(formatted)
+    if len(title) > 36:
+        title = title[:36].rsplit(" ", 1)[0].rstrip(".,;:-") or title[:36]
+    return title
+
+
 def derive_fallback_title(message: str) -> str:
-    """Create a clean 2-6 word fallback title from the first message."""
-    clean = re.sub(r"\s+", " ", (message or "").strip())
-    clean = re.sub(r"^(hey|hi|hello|hermes|please|can you|could you|help me)\b[\s,:-]*", "", clean, flags=re.IGNORECASE)
+    """Create a crisp 2-4 word Title Case header from the first user message."""
+    clean = clean_user_text(message)
+    clean = re.sub(r"@image:\S+", "", clean)
+    clean = re.sub(r"https?://\S+", "", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    clean = re.sub(
+        r"^(hey|hi|hello|hermes|please|can you|could you|help me|i want to|i would like to)\b[\s,:-]*",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    )
     clean = clean.strip(" .?!,;:-")
     if not clean:
         return "General Chat"
-    words = clean.split()[:6]
-    title = " ".join(words)
-    if len(title) > 48:
-        title = title[:45].rstrip() + "..."
-    return title[0].upper() + title[1:]
+    raw_words = [w.strip(".,?!;:()[]\"'`") for w in clean.split()]
+    keywords = [w for w in raw_words if w and w.lower() not in _STOPWORDS and len(w) > 1]
+    chosen = keywords[:3] if len(keywords) >= 2 else [w for w in raw_words if w][:3]
+    return sanitize_title(" ".join(chosen), max_words=4)
 
 
 def is_short_continuation(message: str, active_topic: Optional[Topic], now: Optional[float] = None) -> bool:
@@ -117,6 +202,7 @@ class TopicRouter:
             return None
 
     def route(self, user_text: str, *, now: Optional[float] = None) -> RoutingDecision:
+        user_text = clean_user_text(user_text)
         now = time.time() if now is None else now
         mode = self.store.get_mode()
         active_id = self.store.get_active_topic_id()
@@ -219,7 +305,8 @@ class TopicRouter:
         if llm_decision is not None:
             return llm_decision
 
-        # Fail-open fallback if LLM is unavailable: use top embedding match or stay on active topic.
+        # Fail-open fallback if LLM is unavailable: match top topic if reasonably close,
+        # otherwise start a new topic instead of dumping unrelated prompts into one bucket.
         if ranked and ranked[0][1] >= FALLBACK_MATCH_THRESHOLD:
             top_topic, top_score = ranked[0]
             action = "continue" if (active_topic and top_topic.id == active_topic.id) else "switch"
@@ -232,6 +319,21 @@ class TopicRouter:
                 last_active_age=format_age(top_topic.updated_at, now),
                 method="embedding",
                 score=top_score,
+                embedding=vec,
+            )
+
+        if ranked and vec is not None:
+            title = derive_fallback_title(user_text)
+            new_topic = self.store.create_topic(title, summary=user_text[:180], centroid=vec)
+            return RoutingDecision(
+                action="new",
+                topic_id=new_topic.id,
+                topic_title=new_topic.title,
+                previous_topic_id=active_id,
+                turn_count=0,
+                last_active_age="just now",
+                method="embedding",
+                score=ranked[0][1],
                 embedding=vec,
             )
 
@@ -280,32 +382,35 @@ class TopicRouter:
         return out
 
     def _generate_title_or_fallback(self, user_text: str) -> str:
+        clean = clean_user_text(user_text)
         llm = self._get_llm()
         if llm is None:
-            return derive_fallback_title(user_text)
+            return derive_fallback_title(clean)
         try:
             result = llm.complete(
                 messages=[
                     {
                         "role": "system",
                         "content": (
-                            "Generate a concise 2-5 word topic title for the user's message. "
-                            "Reply with ONLY the title, no quotes or punctuation."
+                            "Generate a crisp 2-3 word topic header in Title Case for the user's message "
+                            "(max 4 words, no sentences, no quotes, no punctuation). "
+                            "Examples: 'Intel Ethernet Fix', 'Omarchy Typo Search', 'Auto-Topics Plugin'. "
+                            "Reply with ONLY the header."
                         ),
                     },
-                    {"role": "user", "content": user_text[:500]},
+                    {"role": "user", "content": clean[:500]},
                 ],
                 task=AUX_TASK_KEY,
-                max_tokens=20,
+                max_tokens=16,
                 temperature=0.0,
                 purpose="auto_topics.title",
             )
-            title = (getattr(result, "text", "") or "").strip().strip("\"'`")
-            if title and len(title) <= 64:
-                return title
+            title = (getattr(result, "text", "") or "").strip()
+            if title:
+                return sanitize_title(title, max_words=4)
         except Exception as exc:
             logger.debug("Auto-Topics title generation skipped: %s", exc)
-        return derive_fallback_title(user_text)
+        return derive_fallback_title(clean)
 
     def _route_with_llm(
         self,
@@ -360,8 +465,8 @@ class TopicRouter:
 
         if action == "new":
             new_topic = self.store.create_topic(
-                title or derive_fallback_title(user_text),
-                summary=user_text[:180],
+                sanitize_title(title, max_words=4) if title else derive_fallback_title(user_text),
+                summary=clean_user_text(user_text)[:180],
                 centroid=vec,
             )
             return RoutingDecision(

@@ -1,0 +1,9 @@
+{
+  "name": "auto-topics",
+  "label": "Auto-Topics",
+  "description": "Sessionless Hermes: automatic topic routing state and controls.",
+  "icon": "Puzzle",
+  "version": "0.1.0",
+  "tab": { "path": "/auto-topics", "hidden": true },
+  "api": "plugin_api.py"
+}

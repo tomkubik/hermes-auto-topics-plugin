@@ -11,7 +11,13 @@ from agent.context_engine import ContextEngine
 from hermes_constants import get_hermes_home
 
 from .embeddings import LocalEmbedder
-from .router import AUX_TASK_KEY, RoutingDecision, TopicRouter
+from .router import (
+    AUX_TASK_KEY,
+    RoutingDecision,
+    TopicRouter,
+    clean_user_text,
+    is_internal_system_prompt,
+)
 from .store import TopicStore
 
 logger = logging.getLogger("hermes.plugins.auto_topics")
@@ -87,6 +93,10 @@ class AutoTopicsEngine(ContextEngine):
         self.context_length = context_length
         self.threshold_percent = threshold_percent
         self.threshold_tokens = int(context_length * threshold_percent)
+        self.threshold_tokens_cap: Optional[int] = None
+        self.model_thresholds: dict[str, Any] = {}
+        self._threshold_tokens: Optional[int] = None
+        self._tail_token_budget: Optional[int] = None
         self.last_prompt_tokens = 0
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
@@ -105,6 +115,22 @@ class AutoTopicsEngine(ContextEngine):
     @property
     def name(self) -> str:
         return "auto-topics"
+
+    @staticmethod
+    def _coerce_threshold_tokens_cap(value: Any) -> Optional[int]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            ivalue = int(value)
+        except (TypeError, ValueError):
+            return None
+        return ivalue if ivalue > 0 else None
+
+    @staticmethod
+    def _effective_threshold_percent(context_length: int, threshold_percent: float) -> float:
+        if context_length and context_length < 512_000:
+            return max(threshold_percent, 0.75)
+        return threshold_percent
 
     def _data_dir(self) -> Path:
         if self._explicit_db_path is not None:
@@ -231,11 +257,14 @@ class AutoTopicsEngine(ContextEngine):
             return None
 
         in_flight = non_system[last_user_idx:]
-        user_text = extract_text(
+        raw_user_text = extract_text(
             incoming_message.get("content")
             if isinstance(incoming_message, dict) and incoming_message.get("content") is not None
             else in_flight[0].get("content")
         ).strip()
+        if not raw_user_text or is_internal_system_prompt(raw_user_text):
+            return None
+        user_text = clean_user_text(raw_user_text)
         if not user_text:
             return None
 
@@ -292,7 +321,10 @@ class AutoTopicsEngine(ContextEngine):
         if last_user_idx is None:
             return
 
-        user_text = extract_text(messages[last_user_idx].get("content")).strip()
+        raw_user_text = extract_text(messages[last_user_idx].get("content")).strip()
+        if not raw_user_text or is_internal_system_prompt(raw_user_text):
+            return
+        user_text = clean_user_text(raw_user_text)
         assistant_text = ""
         for msg in reversed(messages[last_user_idx + 1 :]):
             if msg.get("role") == "assistant":

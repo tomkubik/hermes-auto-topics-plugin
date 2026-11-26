@@ -341,3 +341,66 @@ def test_desktop_rpc_methods(tmp_path):
     del_res = methods["delete"]({"topic_id": t2.id})
     assert del_res["ok"] is True
     assert len(del_res["topics"]) == 1
+
+
+def test_internal_prompt_filtering_and_crisp_titles(tmp_path):
+    assert router_mod.is_internal_system_prompt(
+        "Review the conversation above and update the skill library. Be ACTIVE"
+    )
+    assert router_mod.is_internal_system_prompt(
+        "Review the conversation above and consider saving to memory if appropriate."
+    )
+    assert not router_mod.is_internal_system_prompt(
+        "How do I configure Intel Ethernet on Omarchy?"
+    )
+
+    cleaned = router_mod.clean_user_text(
+        "[System: The active model for this chat has changed to gemini-4]\n\nFix Intel Ethernet card"
+    )
+    assert cleaned == "Fix Intel Ethernet card"
+
+    title = router_mod.derive_fallback_title(
+        "Please help me fix the Intel Ethernet card on Omarchy Linux"
+    )
+    assert 1 <= len(title.split()) <= 4
+    assert len(title) <= 36
+
+    assert router_mod.sanitize_title("fix intel ethernet pr now please") == "Fix Intel Ethernet PR"
+
+    # Engine must skip internal review prompts completely
+    engine = engine_mod.AutoTopicsEngine(
+        db_path=tmp_path / "topics.db",
+        embedder=FakeEmbedder(),
+        llm_getter=lambda: FakeLLM(title="Intel Ethernet Fix"),
+    )
+    engine.on_session_start("sess_filter")
+    sys_msg = {"role": "system", "content": "You are Hermes."}
+    review_req = [
+        sys_msg,
+        {"role": "user", "content": "Review the conversation above and update the skill library."},
+    ]
+    assert engine.select_context(review_req) is None
+    engine.on_turn_complete([*review_req, {"role": "assistant", "content": "Updated skill."}])
+    assert engine.get_store().list_topics() == []
+
+
+def test_fail_open_without_llm_creates_new_topic_when_dissimilar(tmp_path):
+    store = store_mod.TopicStore(tmp_path / "topics.db")
+    embedder = FakeEmbedder()
+    router = router_mod.TopicRouter(store, embedder, llm_getter=lambda: None)
+
+    d1 = router.route("Help me configure VLANs on my ethernet switch and router.")
+    store.append_turn(
+        d1.topic_id,
+        session_id="s1",
+        user_text="vlan router",
+        assistant_text="ok",
+        messages=[{"role": "user", "content": "vlan router"}, {"role": "assistant", "content": "ok"}],
+        embedding=d1.embedding,
+    )
+    store.set_active_topic_id(d1.topic_id)
+
+    # Ambiguous (~0.58) with no LLM should create a new topic instead of dumping into active
+    d2 = router.route("Can you remind me what temperature we talked about setting earlier today?")
+    assert d2.action == "new"
+    assert d2.topic_id != d1.topic_id
