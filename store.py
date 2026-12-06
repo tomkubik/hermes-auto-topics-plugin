@@ -64,6 +64,7 @@ class Topic:
     created_at: float
     updated_at: float
     archived: bool = False
+    session_id: Optional[str] = None
 
 
 @dataclass
@@ -87,7 +88,8 @@ CREATE TABLE IF NOT EXISTS topics (
     turn_count INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    archived INTEGER NOT NULL DEFAULT 0
+    archived INTEGER NOT NULL DEFAULT 0,
+    session_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS turns (
@@ -131,6 +133,48 @@ class TopicStore:
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
             conn.executescript(_SCHEMA_SQL)
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(topics)").fetchall()
+            }
+            if "session_id" not in cols:
+                conn.execute("ALTER TABLE topics ADD COLUMN session_id TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_topics_session_id ON topics(session_id)"
+            )
+            backfilled = conn.execute(
+                "SELECT value FROM settings WHERE key = 'session_id_backfilled_v1'"
+            ).fetchone()
+            if not backfilled:
+                topic_rows = conn.execute(
+                    "SELECT id, session_id FROM topics WHERE archived = 0 "
+                    "ORDER BY turn_count DESC, updated_at DESC"
+                ).fetchall()
+                claimed: set[str] = {
+                    str(r["session_id"]).strip()
+                    for r in topic_rows
+                    if r["session_id"] and str(r["session_id"]).strip()
+                }
+                for r in topic_rows:
+                    if r["session_id"] and str(r["session_id"]).strip():
+                        continue
+                    turn_row = conn.execute(
+                        "SELECT session_id FROM turns "
+                        "WHERE topic_id = ? AND session_id != '' "
+                        "ORDER BY id DESC LIMIT 1",
+                        (r["id"],),
+                    ).fetchone()
+                    cand = str(turn_row["session_id"]).strip() if turn_row else ""
+                    if cand and cand not in claimed:
+                        conn.execute(
+                            "UPDATE topics SET session_id = ? WHERE id = ?",
+                            (cand, r["id"]),
+                        )
+                        claimed.add(cand)
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES('session_id_backfilled_v1', '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = '1'"
+                )
 
     # -- Settings ------------------------------------------------------------
 
@@ -190,6 +234,8 @@ class TopicStore:
     @staticmethod
     def _row_to_topic(row: sqlite3.Row) -> Topic:
         centroid = json.loads(row["centroid_json"]) if row["centroid_json"] else None
+        raw_sid = row["session_id"] if "session_id" in row.keys() else None
+        session_id = str(raw_sid).strip() if raw_sid else None
         return Topic(
             id=row["id"],
             title=row["title"],
@@ -199,6 +245,7 @@ class TopicStore:
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
             archived=bool(row["archived"]),
+            session_id=session_id or None,
         )
 
     def create_topic(
@@ -207,14 +254,21 @@ class TopicStore:
         *,
         summary: str = "",
         centroid: Optional[list[float]] = None,
+        session_id: Optional[str] = None,
     ) -> Topic:
         now = time.time()
         topic_id = f"t_{uuid.uuid4().hex[:8]}"
         norm_centroid = _normalize(centroid) if centroid else None
+        clean_sid = (session_id or "").strip() or None
         with self._lock, self._connect() as conn:
+            if clean_sid:
+                conn.execute(
+                    "UPDATE topics SET session_id = NULL WHERE session_id = ?",
+                    (clean_sid,),
+                )
             conn.execute(
-                "INSERT INTO topics(id, title, summary, centroid_json, turn_count, created_at, updated_at, archived) "
-                "VALUES(?, ?, ?, ?, 0, ?, ?, 0)",
+                "INSERT INTO topics(id, title, summary, centroid_json, turn_count, created_at, updated_at, archived, session_id) "
+                "VALUES(?, ?, ?, ?, 0, ?, ?, 0, ?)",
                 (
                     topic_id,
                     title.strip() or "Untitled Topic",
@@ -222,6 +276,7 @@ class TopicStore:
                     json.dumps(norm_centroid) if norm_centroid else None,
                     now,
                     now,
+                    clean_sid,
                 ),
             )
         return Topic(
@@ -233,6 +288,7 @@ class TopicStore:
             created_at=now,
             updated_at=now,
             archived=False,
+            session_id=clean_sid,
         )
 
     def get_topic(self, topic_id: str) -> Optional[Topic]:
@@ -241,6 +297,66 @@ class TopicStore:
                 "SELECT * FROM topics WHERE id = ?", (topic_id,)
             ).fetchone()
             return self._row_to_topic(row) if row else None
+
+    def get_topic_by_session(self, session_id: str) -> Optional[Topic]:
+        clean = (session_id or "").strip()
+        if not clean:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM topics WHERE session_id = ? AND archived = 0 "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (clean,),
+            ).fetchone()
+            return self._row_to_topic(row) if row else None
+
+    def bind_topic_session(self, topic_id: str, session_id: str) -> Optional[Topic]:
+        clean_tid = (topic_id or "").strip()
+        clean_sid = (session_id or "").strip()
+        if not clean_tid or not clean_sid:
+            return None
+        with self._lock, self._connect() as conn:
+            exists = conn.execute(
+                "SELECT id FROM topics WHERE id = ?", (clean_tid,)
+            ).fetchone()
+            if not exists:
+                return None
+            conn.execute(
+                "UPDATE topics SET session_id = NULL WHERE session_id = ? AND id != ?",
+                (clean_sid, clean_tid),
+            )
+            conn.execute(
+                "UPDATE topics SET session_id = ?, updated_at = ? WHERE id = ?",
+                (clean_sid, time.time(), clean_tid),
+            )
+        return self.get_topic(clean_tid)
+
+    def clear_topic_session(self, topic_id: str) -> None:
+        clean_tid = (topic_id or "").strip()
+        if not clean_tid:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE topics SET session_id = NULL WHERE id = ?", (clean_tid,)
+            )
+
+    def session_has_other_topics(self, session_id: str, topic_id: str) -> bool:
+        """True if `turns` records another topic inside `session_id`, or if `topic_id` has turns from another session."""
+        clean_sid = (session_id or "").strip()
+        if not clean_sid:
+            return True
+        with self._lock, self._connect() as conn:
+            other_topic = conn.execute(
+                "SELECT 1 FROM turns WHERE session_id = ? AND topic_id != ? LIMIT 1",
+                (clean_sid, topic_id),
+            ).fetchone()
+            if other_topic is not None:
+                return True
+            other_session = conn.execute(
+                "SELECT 1 FROM turns WHERE topic_id = ? AND session_id != '' AND session_id != ? LIMIT 1",
+                (topic_id, clean_sid),
+            ).fetchone()
+            return other_session is not None
 
     def list_topics(self, *, include_archived: bool = False, limit: int = 100) -> list[Topic]:
         with self._lock, self._connect() as conn:
@@ -485,14 +601,23 @@ class TopicStore:
         if src_topic_id == dst_topic_id:
             return False
         with self._lock, self._connect() as conn:
-            src = conn.execute("SELECT id FROM topics WHERE id = ?", (src_topic_id,)).fetchone()
-            dst = conn.execute("SELECT id FROM topics WHERE id = ?", (dst_topic_id,)).fetchone()
+            src = conn.execute("SELECT id, session_id FROM topics WHERE id = ?", (src_topic_id,)).fetchone()
+            dst = conn.execute("SELECT id, session_id FROM topics WHERE id = ?", (dst_topic_id,)).fetchone()
             if not src or not dst:
                 return False
             conn.execute(
                 "UPDATE turns SET topic_id = ? WHERE topic_id = ?",
                 (dst_topic_id, src_topic_id),
             )
+            if not dst["session_id"] and src["session_id"]:
+                conn.execute(
+                    "UPDATE topics SET session_id = NULL WHERE id = ?",
+                    (src_topic_id,),
+                )
+                conn.execute(
+                    "UPDATE topics SET session_id = ? WHERE id = ?",
+                    (src["session_id"], dst_topic_id),
+                )
             self._recompute_topic_stats(conn, dst_topic_id)
             conn.execute("DELETE FROM topics WHERE id = ?", (src_topic_id,))
         if self.get_active_topic_id() == src_topic_id:

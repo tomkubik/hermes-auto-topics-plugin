@@ -5,7 +5,12 @@ from __future__ import annotations
 import logging
 
 from .commands import register_commands
-from .engine import AutoTopicsEngine, RoutingBadgeRegistry, format_routing_badge
+from .engine import (
+    AutoTopicsEngine,
+    RoutingBadgeRegistry,
+    format_routing_badge,
+    set_shared_engine,
+)
 from .router import AUX_TASK_KEY
 from .rpc import register_rpc_methods
 
@@ -51,6 +56,7 @@ def register(ctx) -> None:
         llm_getter=_get_llm,
         badge_registry=badge_registry,
     )
+    set_shared_engine(engine)
     ctx.register_context_engine(engine)
 
     # 3. Append a compact routing badge to replies when a topic switch or new topic occurs.

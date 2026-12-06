@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import re
+import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .embeddings import LocalEmbedder
@@ -80,15 +82,174 @@ _ROUTING_SCHEMA = {
 
 @dataclass
 class RoutingDecision:
-    action: str  # "continue" | "switch" | "new" | "pinned"
+    action: str  # "continue" | "switch" | "new" | "pinned" | "passthrough"
     topic_id: str
     topic_title: str
     previous_topic_id: Optional[str]
     turn_count: int
     last_active_age: str
-    method: str  # "pinned" | "heuristic" | "embedding" | "llm" | "bootstrap"
+    method: str  # "pinned" | "heuristic" | "embedding" | "llm" | "bootstrap" | "off"
     score: float = 0.0
     embedding: Optional[list[float]] = None
+    session_id: Optional[str] = None
+
+
+def inspect_hermes_sessions(
+    hermes_home: Optional[Path], session_ids: set[str]
+) -> tuple[Optional[dict[str, str]], set[str], dict[str, int]]:
+    """Inspect ~/.hermes/state.db for live, non-archived, non-hidden sessions.
+
+    Returns ``(live_tip_map, hidden_or_special_ids, message_counts)``.
+    ``live_tip_map`` is ``None`` when ``state.db`` does not exist (e.g. unit tests
+    without a full Hermes home), so callers only prune stale bindings when a real
+    ``state.db`` is present.
+    """
+    clean_ids = {s.strip() for s in session_ids if s and s.strip()}
+    if hermes_home is None:
+        return None, set(), {}
+    db_path = Path(hermes_home) / "state.db"
+    if not db_path.exists():
+        return None, set(), {}
+    live_map: dict[str, str] = {}
+    special_ids: set[str] = set()
+    msg_counts: dict[str, int] = {}
+    try:
+        with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {
+                r["name"]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "sessions" not in tables:
+                return None, set(), {}
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(sessions)").fetchall()
+            }
+            has_hidden = "hidden" in cols
+            has_archived = "archived" in cols
+            has_parent = "parent_session_id" in cols
+            has_msg_count = "message_count" in cols
+            for sid in clean_ids:
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE id = ? LIMIT 1", (sid,)
+                ).fetchone()
+                if row is None:
+                    continue
+                cur = row
+                if has_parent:
+                    seen = {str(cur["id"])}
+                    for _ in range(8):
+                        child_sql = (
+                            "SELECT * FROM sessions WHERE parent_session_id = ? "
+                            + ("AND archived = 0 " if has_archived else "")
+                            + "ORDER BY started_at DESC LIMIT 1"
+                        )
+                        child = conn.execute(child_sql, (cur["id"],)).fetchone()
+                        if child is None or str(child["id"]) in seen:
+                            break
+                        seen.add(str(child["id"]))
+                        cur = child
+                resolved_id = str(cur["id"])
+                archived = bool(cur["archived"]) if has_archived else False
+                hidden = bool(cur["hidden"]) if has_hidden else False
+                source = str(cur["source"] or "").strip().lower()
+                if has_msg_count:
+                    msg_counts[sid] = int(cur["message_count"] or 0)
+                    msg_counts[resolved_id] = int(cur["message_count"] or 0)
+                if hidden or source in {"cron", "subagent"}:
+                    special_ids.add(sid)
+                    special_ids.add(resolved_id)
+                    continue
+                if not archived:
+                    live_map[sid] = resolved_id
+    except Exception as exc:
+        logger.debug("Auto-Topics state.db inspection skipped: %s", exc)
+        return None, set(), {}
+    return live_map, special_ids, msg_counts
+
+
+def read_hermes_session_title(
+    hermes_home: Optional[Path], session_id: str
+) -> Optional[tuple[str, str]]:
+    """Return ``(title, title_source)`` from ``state.db`` for ``session_id``, if present."""
+    clean_sid = (session_id or "").strip()
+    if not clean_sid or hermes_home is None:
+        return None
+    db_path = Path(hermes_home) / "state.db"
+    if not db_path.exists():
+        return None
+    try:
+        with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+            conn.row_factory = sqlite3.Row
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(sessions)").fetchall()
+            }
+            if "title" not in cols:
+                return None
+            sel = "title, title_source" if "title_source" in cols else "title, '' AS title_source"
+            row = conn.execute(
+                f"SELECT {sel} FROM sessions WHERE id = ? LIMIT 1", (clean_sid,)
+            ).fetchone()
+            if row is None:
+                return None
+            return (str(row["title"] or "").strip(), str(row["title_source"] or "").strip())
+    except Exception:
+        return None
+
+
+def write_hermes_session_title(
+    hermes_home: Optional[Path],
+    session_id: str,
+    title: str,
+    *,
+    force: bool = False,
+) -> bool:
+    """Write ``title`` onto ``sessions`` in ``state.db`` (respecting manual user renames unless ``force=True``)."""
+    clean_sid = (session_id or "").strip()
+    clean_title = (title or "").strip()
+    if not clean_sid or not clean_title or hermes_home is None:
+        return False
+    db_path = Path(hermes_home) / "state.db"
+    if not db_path.exists():
+        return False
+    try:
+        with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+            conn.row_factory = sqlite3.Row
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(sessions)").fetchall()
+            }
+            if "title" not in cols:
+                return False
+            has_source = "title_source" in cols
+            row = conn.execute(
+                "SELECT title" + (", title_source" if has_source else "") + " FROM sessions WHERE id = ? LIMIT 1",
+                (clean_sid,),
+            ).fetchone()
+            if row is None:
+                return False
+            existing_source = str(row["title_source"] or "").strip() if has_source else ""
+            if not force and existing_source == "user":
+                return False
+            new_source = "user" if force else "auto_topics"
+            if has_source:
+                conn.execute(
+                    "UPDATE sessions SET title = ?, title_source = ? WHERE id = ?",
+                    (clean_title, new_source, clean_sid),
+                )
+            else:
+                conn.execute(
+                    "UPDATE sessions SET title = ? WHERE id = ?",
+                    (clean_title, clean_sid),
+                )
+            return True
+    except Exception as exc:
+        logger.debug("Auto-Topics state.db title sync skipped: %s", exc)
+        return False
 
 
 def clean_user_text(message: str) -> str:
@@ -201,7 +362,13 @@ class TopicRouter:
         except Exception:
             return None
 
-    def route(self, user_text: str, *, now: Optional[float] = None) -> RoutingDecision:
+    def route(
+        self,
+        user_text: str,
+        *,
+        now: Optional[float] = None,
+        allow_sticky: bool = True,
+    ) -> RoutingDecision:
         user_text = clean_user_text(user_text)
         now = time.time() if now is None else now
         mode = self.store.get_mode()
@@ -224,6 +391,7 @@ class TopicRouter:
                     method="pinned",
                     score=1.0,
                     embedding=vec,
+                    session_id=pinned.session_id,
                 )
             self.store.set_pinned_topic_id(None)
 
@@ -243,10 +411,11 @@ class TopicRouter:
                 method="bootstrap",
                 score=1.0,
                 embedding=vec,
+                session_id=topic.session_id,
             )
 
         # Tier 0c: Short recent continuation sticks to active topic (0 ms, $0).
-        if is_short_continuation(user_text, active_topic, now=now) and active_topic is not None:
+        if allow_sticky and is_short_continuation(user_text, active_topic, now=now) and active_topic is not None:
             vec = self._maybe_embed(user_text, mode)
             return RoutingDecision(
                 action="continue",
@@ -258,6 +427,7 @@ class TopicRouter:
                 method="heuristic",
                 score=1.0,
                 embedding=vec,
+                session_id=active_topic.session_id,
             )
 
         # Tier 1: Local CPU ONNX embeddings (default in hybrid mode).
@@ -348,7 +518,113 @@ class TopicRouter:
             method="heuristic",
             score=0.0,
             embedding=vec,
+            session_id=fallback_topic.session_id,
         )
+
+    def route_for_session(
+        self,
+        user_text: str,
+        *,
+        current_session_id: str = "",
+        hermes_home: Optional[Path] = None,
+        now: Optional[float] = None,
+    ) -> RoutingDecision:
+        """Route a message with ``1 Topic = 1 Hermes Session`` resolution.
+
+        Validates bound ``session_id``s against ``state.db`` (when available),
+        synchronizes the active topic from ``current_session_id`` when viewing a
+        topic chat, and returns a ``RoutingDecision`` whose ``session_id`` names
+        the target Hermes chat (or ``None`` when Desktop should open a fresh chat).
+        """
+        clean_sid = (current_session_id or "").strip()
+        mode = self.store.get_mode()
+        if mode == "off" or is_internal_system_prompt(user_text):
+            return RoutingDecision(
+                action="passthrough",
+                topic_id="",
+                topic_title="",
+                previous_topic_id=None,
+                turn_count=0,
+                last_active_age="",
+                method="off",
+                session_id=clean_sid or None,
+            )
+
+        all_topics = self.store.list_topics(limit=200)
+        candidate_sids = {t.session_id for t in all_topics if t.session_id}
+        if clean_sid:
+            candidate_sids.add(clean_sid)
+
+        live_map, special_ids, msg_counts = inspect_hermes_sessions(
+            hermes_home, {s for s in candidate_sids if s}
+        )
+        if clean_sid and clean_sid in special_ids:
+            # Never hijack hidden Bot Mode forever-chats, cron sessions, or subagents.
+            return RoutingDecision(
+                action="passthrough",
+                topic_id="",
+                topic_title="",
+                previous_topic_id=None,
+                turn_count=0,
+                last_active_age="",
+                method="off",
+                session_id=clean_sid,
+            )
+
+        if live_map is not None:
+            for t in all_topics:
+                if not t.session_id:
+                    continue
+                resolved = live_map.get(t.session_id)
+                if resolved is None:
+                    self.store.clear_topic_session(t.id)
+                elif resolved != t.session_id:
+                    self.store.bind_topic_session(t.id, resolved)
+
+        bound_current = self.store.get_topic_by_session(clean_sid) if clean_sid else None
+        if bound_current is not None:
+            self.store.set_active_topic_id(bound_current.id)
+            allow_sticky = True
+        else:
+            # On a blank New Chat draft (clean_sid == ""), don't force sticky short
+            # follow-ups onto an old chat unless it matches semantically or is pinned.
+            allow_sticky = bool(clean_sid)
+
+        decision = self.route(user_text, now=now, allow_sticky=allow_sticky)
+        matched = self.store.get_topic(decision.topic_id)
+        if matched is None:
+            return decision
+
+        target_sid = matched.session_id
+        if target_sid:
+            decision.session_id = target_sid
+            if decision.action != "pinned":
+                decision.action = "continue" if (clean_sid and target_sid == clean_sid) else "switch"
+            self.store.set_active_topic_id(matched.id)
+            return decision
+
+        # Topic has no bound session yet: claim current_session_id ONLY if it is a
+        # clean unowned session (not bound to another topic and not already populated
+        # with unrelated chat history).
+        can_claim_current = False
+        if clean_sid and bound_current is None:
+            if not self.store.session_has_other_topics(clean_sid, matched.id):
+                existing_msgs = msg_counts.get(clean_sid, 0) if live_map is not None else 0
+                if existing_msgs == 0 or matched.turn_count > 0:
+                    can_claim_current = existing_msgs == 0
+
+        if can_claim_current:
+            self.store.bind_topic_session(matched.id, clean_sid)
+            decision.session_id = clean_sid
+            if decision.action != "pinned":
+                decision.action = "continue"
+        else:
+            decision.session_id = None
+            if decision.action != "pinned":
+                decision.action = "new"
+
+        self.store.set_active_topic_id(matched.id)
+        return decision
 
     def _maybe_embed(self, text: str, mode: str) -> Optional[list[float]]:
         if mode != "hybrid" or self.embedder is None:

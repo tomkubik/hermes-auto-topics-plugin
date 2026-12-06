@@ -34,6 +34,7 @@ import {
   ROUTES_AREA,
   ScrollArea,
   SegmentedControl,
+  SESSION_ROW_AREAS,
   SIDEBAR_NAV_AREA,
   StatusDot,
   Tip,
@@ -57,10 +58,121 @@ const MODE_OPTIONS = [
 const PREVIEW_LIMIT = 420;
 const DEFAULT_PREFS = {
   showComposerBar: true,
+  autoRouteChats: true,
 };
+const DRAFT_STASH_KEY = 'hermes:composer-drafts:v4';
+const LEGACY_DRAFTS_KEY = 'hermes:composer-drafts';
 
 let _restClient = null;
 let _preferRest = false;
+let _bypassMiddlewareText = null;
+let _pendingNewTopicBind = null;
+
+function clearStashedDraftForRedirect(oldSessionId, sentText) {
+  if (!oldSessionId || typeof window === 'undefined' || !window.localStorage) {
+    return;
+  }
+  setTimeout(() => {
+    try {
+      const raw = window.localStorage.getItem(DRAFT_STASH_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) || {};
+        const drafts = parsed.drafts && typeof parsed.drafts === 'object' ? parsed.drafts : {};
+        const cleared = parsed.cleared && typeof parsed.cleared === 'object' ? parsed.cleared : {};
+        if (!drafts[oldSessionId] || drafts[oldSessionId].text === sentText) {
+          delete drafts[oldSessionId];
+          cleared[oldSessionId] = Date.now() + 25;
+          window.localStorage.setItem(
+            DRAFT_STASH_KEY,
+            JSON.stringify({ ...parsed, drafts, cleared, mirrored: false })
+          );
+        }
+      }
+      const legacyRaw = window.localStorage.getItem(LEGACY_DRAFTS_KEY);
+      if (legacyRaw) {
+        const legacy = JSON.parse(legacyRaw) || {};
+        if (legacy[oldSessionId] === sentText) {
+          delete legacy[oldSessionId];
+          window.localStorage.setItem(LEGACY_DRAFTS_KEY, JSON.stringify(legacy));
+        }
+      }
+    } catch (_err) {
+      // Best-effort draft cleanup.
+    }
+  }, 45);
+}
+
+async function openTopicChat(topicOrSessionId) {
+  const sessionId =
+    typeof topicOrSessionId === 'string'
+      ? topicOrSessionId.trim()
+      : String((topicOrSessionId && topicOrSessionId.session_id) || '').trim();
+  if (sessionId && typeof host.openSession === 'function') {
+    try {
+      await host.openSession(sessionId, { intent: 'main', awaitHydration: true });
+      return true;
+    } catch (_err) {
+      host.navigate(`/${encodeURIComponent(sessionId)}`);
+      return true;
+    }
+  }
+  if (typeof host.newChat === 'function') {
+    host.newChat();
+    return true;
+  }
+  host.navigate('/');
+  return false;
+}
+
+async function submitToTargetComposer(targetAddress, text) {
+  if (!host.composer || typeof host.composer.submit !== 'function') {
+    return false;
+  }
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    _bypassMiddlewareText = text;
+    try {
+      if (host.composer.submit(targetAddress, text)) {
+        return true;
+      }
+    } catch (_err) {
+      // Wait for target composer surface to mount and claim address.
+    }
+    _bypassMiddlewareText = null;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  if (typeof host.composer.setDraft === 'function') {
+    await host.composer.setDraft(null, text).catch(() => false);
+  }
+  return false;
+}
+
+function tryFlushPendingBind(storedSessionId) {
+  const cleanSid = String(storedSessionId || '').trim();
+  if (!cleanSid || !_pendingNewTopicBind) {
+    return;
+  }
+  const pending = _pendingNewTopicBind;
+  if (Date.now() - pending.armedAt > 30000) {
+    _pendingNewTopicBind = null;
+    return;
+  }
+  _pendingNewTopicBind = null;
+  void callBackend('bind_session', {
+    topic_id: pending.topicId,
+    session_id: cleanSid,
+    title: pending.title || '',
+  })
+    .then((res) => {
+      if (res && Array.isArray(res.topics)) {
+        queryClient.setQueryData(QUERY_KEY, res);
+      }
+      const runtimeId = host.state && host.state.activeSessionId ? host.state.activeSessionId.get() : null;
+      if (runtimeId && pending.title) {
+        void host.request('session.title', { session_id: runtimeId, title: pending.title }).catch(() => {});
+      }
+    })
+    .catch(() => {});
+}
 
 async function callBackend(method, params = {}) {
   const tryRest = async () => {
@@ -117,7 +229,19 @@ function useTopicsData() {
 
   const pinMut = useMutation({
     mutationFn: (topicId) => callBackend('pin', { topic_id: topicId }),
-    onSuccess: syncData,
+    onSuccess: (res, topicId) => {
+      syncData(res);
+      const matched =
+        (res && Array.isArray(res.topics) && res.topics.find((t) => t.id === topicId)) || null;
+      const sid = (res && res.session_id) || (matched && matched.session_id);
+      if (sid && host.sessions && typeof host.sessions.pin === 'function') {
+        try {
+          host.sessions.pin(sid, Boolean(res && res.pinned));
+        } catch (_err) {
+          // Ignore pin sync errors on older hosts.
+        }
+      }
+    },
   });
 
   const modeMut = useMutation({
@@ -383,7 +507,7 @@ function TopicDetailPanel({
                     variant: 'default',
                     onClick: () => {
                       if (!topic.active) onSwitch(topic.id);
-                      host.navigate('/');
+                      void openTopicChat(topic);
                     },
                     children: 'Continue in Chat →',
                   })
@@ -1118,11 +1242,14 @@ function ComposerTopicBar({ prefsAtom }) {
                         }),
                       ]
                     : topics.slice(0, 10).map((t) =>
-                        jsxs(
-                          DropdownMenuItem,
-                          {
-                            onSelect: () => switchMut.mutate(t.id),
-                            children: [
+                      jsxs(
+                        DropdownMenuItem,
+                        {
+                          onSelect: () => {
+                            switchMut.mutate(t.id);
+                            void openTopicChat(t);
+                          },
+                          children: [
                               jsx(StatusDot, { tone: t.active ? 'good' : 'muted' }),
                               jsx('span', {
                                 style: {
@@ -1266,6 +1393,13 @@ function AutoTopicsSettings({ prefsAtom, updatePrefs }) {
         }),
       }),
       jsx(ToggleRow, {
+        label: 'Auto-route messages into topic chats',
+        description:
+          'Automatically jump to the matching topic chat (or start a fresh chat for a new topic) whenever you send a message.',
+        checked: prefs.autoRouteChats !== false,
+        onChange: (on) => updatePrefs({ autoRouteChats: on }),
+      }),
+      jsx(ToggleRow, {
         label: 'Show topic bar above composer',
         description:
           'Displays the active Auto-Topic, quick topic switcher menu, and Side Panel button directly above the chat input.',
@@ -1343,6 +1477,194 @@ export default {
     subscribeEvent('plugin.auto-topics.routed', invalidateAll);
     subscribeEvent('plugin.auto-topics.updated', invalidateAll);
     subscribeEvent('message.complete', invalidateAll);
+    subscribeEvent('session.info', () => {
+      const focused =
+        host.state && host.state.focusedStoredSessionId
+          ? host.state.focusedStoredSessionId.get()
+          : null;
+      if (focused) {
+        tryFlushPendingBind(focused);
+      }
+    });
+
+    if (
+      host.state &&
+      host.state.focusedStoredSessionId &&
+      typeof host.state.focusedStoredSessionId.listen === 'function'
+    ) {
+      const offFocus = host.state.focusedStoredSessionId.listen((nextSid) => {
+        if (nextSid) {
+          tryFlushPendingBind(nextSid);
+        }
+      });
+      if (typeof ctx.onDispose === 'function' && typeof offFocus === 'function') {
+        ctx.onDispose(offFocus);
+      }
+    }
+
+    // 0. Pre-submit composer middleware: `1 Topic = 1 Real Hermes Chat`.
+    // Routes each outgoing message to its matching topic chat (or opens a new chat
+    // for a brand-new topic) so you immediately continue the conversation there.
+    if (COMPOSER_AREAS && COMPOSER_AREAS.middleware) {
+      ctx.register({
+        id: 'topic-session-router',
+        area: COMPOSER_AREAS.middleware,
+        order: 15,
+        data: {
+          handler: async (draft) => {
+            const text = String((draft && draft.text) || '');
+            const trimmed = text.trim();
+            if (!trimmed || trimmed.startsWith('/')) {
+              return draft;
+            }
+            if (_bypassMiddlewareText !== null && _bypassMiddlewareText === text) {
+              _bypassMiddlewareText = null;
+              return draft;
+            }
+
+            const prefs = prefsAtom.get();
+            if (prefs.autoRouteChats === false) {
+              return draft;
+            }
+
+            const currentStoredId =
+              (host.state &&
+                host.state.focusedStoredSessionId &&
+                host.state.focusedStoredSessionId.get()) ||
+              '';
+
+            let routeRes;
+            try {
+              routeRes = await callBackend('route', {
+                text,
+                session_id: currentStoredId,
+              });
+            } catch (_err) {
+              return draft;
+            }
+
+            if (routeRes && Array.isArray(routeRes.topics)) {
+              queryClient.setQueryData(QUERY_KEY, routeRes);
+            }
+
+            if (!routeRes || !routeRes.ok || routeRes.action === 'passthrough' || !routeRes.topic_id) {
+              return draft;
+            }
+
+            const targetSid = String(routeRes.session_id || '').trim();
+            const hasAttachments = Boolean(draft.attachments && draft.attachments.length > 0);
+
+            // Case 1: Continuing the current chat (or starting a new topic on an already-blank New Chat).
+            if (
+              (targetSid && targetSid === currentStoredId) ||
+              (!targetSid && !currentStoredId)
+            ) {
+              if (!currentStoredId) {
+                _pendingNewTopicBind = {
+                  topicId: routeRes.topic_id,
+                  title: routeRes.topic_title || '',
+                  armedAt: Date.now(),
+                };
+              }
+              return draft;
+            }
+
+            // Case 2: Switching to an existing topic's chat.
+            if (targetSid && targetSid !== currentStoredId) {
+              // From a blank New Chat (`composerScope === null`), opening the target session
+              // and returning `draft` submits directly into `targetSid` (even with attachments!).
+              if (!currentStoredId) {
+                await openTopicChat(targetSid);
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                if (host.notify && routeRes.topic_title) {
+                  host.notify({
+                    kind: 'info',
+                    message: `↪ Switched to topic "${routeRes.topic_title}"`,
+                  });
+                }
+                return draft;
+              }
+
+              // From an occupied chat: if the user staged binary file/image attachments on this
+              // composer, don't drop them via text-only cross-composer submit — let it pass through.
+              if (hasAttachments) {
+                return draft;
+              }
+
+              await openTopicChat(targetSid);
+              const sent = await submitToTargetComposer(targetSid, text);
+              if (sent) {
+                clearStashedDraftForRedirect(currentStoredId, text);
+                if (host.notify && routeRes.topic_title) {
+                  host.notify({
+                    kind: 'info',
+                    message: `↪ Switched to topic "${routeRes.topic_title}"`,
+                  });
+                }
+              }
+              return null;
+            }
+
+            // Case 3: Brand-new topic typed while viewing an existing chat (`!targetSid && currentStoredId`).
+            if (!targetSid && currentStoredId) {
+              if (hasAttachments) {
+                return draft;
+              }
+              _pendingNewTopicBind = {
+                topicId: routeRes.topic_id,
+                title: routeRes.topic_title || '',
+                armedAt: Date.now(),
+              };
+              if (typeof host.newChat === 'function') {
+                host.newChat();
+              } else {
+                host.navigate('/');
+              }
+              const sent = await submitToTargetComposer('new', text);
+              if (sent) {
+                clearStashedDraftForRedirect(currentStoredId, text);
+                if (host.notify && routeRes.topic_title) {
+                  host.notify({
+                    kind: 'info',
+                    message: `✦ New topic "${routeRes.topic_title}"`,
+                  });
+                }
+              }
+              return null;
+            }
+
+            return draft;
+          },
+        },
+      });
+    }
+
+    // Decorate topic-linked rows in the native Chats sidebar with a subtle `↪` mark.
+    if (SESSION_ROW_AREAS && SESSION_ROW_AREAS.trailing) {
+      ctx.register({
+        id: 'session-row-topic-mark',
+        area: SESSION_ROW_AREAS.trailing,
+        order: 50,
+        data: {
+          render: ({ sessionId }) => {
+            const cached = queryClient.getQueryData(QUERY_KEY);
+            const list = cached && Array.isArray(cached.topics) ? cached.topics : [];
+            const match = sessionId ? list.find((t) => t.session_id === sessionId) : null;
+            if (!match) return null;
+            return jsx('span', {
+              title: `Auto-Topic: ${match.title}`,
+              style: {
+                fontSize: '10.5px',
+                color: 'var(--ui-text-quaternary)',
+                padding: '0 2px',
+                userSelect: 'none',
+              },
+              children: '↪',
+            });
+          },
+        },
+      });
+    }
 
     // 1. Full `/auto-topics` workspace page + global 60px rail button (works in Redesign & Classic).
     ctx.register({

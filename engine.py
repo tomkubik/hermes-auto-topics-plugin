@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -17,6 +18,8 @@ from .router import (
     TopicRouter,
     clean_user_text,
     is_internal_system_prompt,
+    read_hermes_session_title,
+    write_hermes_session_title,
 )
 from .store import TopicStore
 
@@ -36,6 +39,40 @@ def extract_text(content: Any) -> str:
                 parts.append(item)
         return "\n".join(p for p in parts if p)
     return ""
+
+
+class PreRouteCache:
+    """Short-lived handoff from pre-submit Desktop `/route` -> `select_context` so we never double-route."""
+
+    def __init__(self, ttl_seconds: float = 45.0) -> None:
+        self._lock = threading.Lock()
+        self._ttl = ttl_seconds
+        self._entries: dict[str, tuple[float, RoutingDecision]] = {}
+
+    def put(self, user_text: str, decision: RoutingDecision) -> None:
+        key = clean_user_text(user_text)
+        if not key:
+            return
+        now = time.time()
+        with self._lock:
+            expired = [k for k, (ts, _) in self._entries.items() if (now - ts) > self._ttl]
+            for k in expired:
+                self._entries.pop(k, None)
+            self._entries[key] = (now, decision)
+
+    def pop(self, user_text: str) -> Optional[RoutingDecision]:
+        key = clean_user_text(user_text)
+        if not key:
+            return None
+        now = time.time()
+        with self._lock:
+            entry = self._entries.pop(key, None)
+        if entry is None:
+            return None
+        ts, decision = entry
+        if (now - ts) > self._ttl:
+            return None
+        return decision
 
 
 class RoutingBadgeRegistry:
@@ -80,6 +117,7 @@ class AutoTopicsEngine(ContextEngine):
         embedder: Optional[LocalEmbedder] = None,
         llm_getter: Optional[Callable[[], Any]] = None,
         badge_registry: Optional[RoutingBadgeRegistry] = None,
+        preroute_cache: Optional[PreRouteCache] = None,
         context_length: int = 128_000,
         threshold_percent: float = 0.75,
         max_topic_turns: int = 24,
@@ -88,6 +126,7 @@ class AutoTopicsEngine(ContextEngine):
         self._embedder = embedder
         self._llm_getter = llm_getter
         self.badge_registry = badge_registry or RoutingBadgeRegistry()
+        self.preroute_cache = preroute_cache or PreRouteCache()
         self.max_topic_turns = max_topic_turns
 
         self.context_length = context_length
@@ -155,12 +194,18 @@ class AutoTopicsEngine(ContextEngine):
     def get_router(self) -> TopicRouter:
         return TopicRouter(self.get_store(), self.get_embedder(), self._llm_getter)
 
+    def get_hermes_home(self) -> Optional[Path]:
+        if self._explicit_db_path is not None:
+            return self._hermes_home
+        return Path(self._hermes_home or get_hermes_home())
+
     def clone_for_agent(self) -> "AutoTopicsEngine":
         clone = AutoTopicsEngine(
             db_path=self._explicit_db_path,
             embedder=self._embedder,
             llm_getter=self._llm_getter,
             badge_registry=self.badge_registry,
+            preroute_cache=self.preroute_cache,
             context_length=self.context_length,
             threshold_percent=self.threshold_percent,
             max_topic_turns=self.max_topic_turns,
@@ -169,6 +214,17 @@ class AutoTopicsEngine(ContextEngine):
         clone.protect_first_n = self.protect_first_n
         clone.protect_last_n = self.protect_last_n
         return clone
+
+    def route_pre_submit(self, user_text: str, *, session_id: str = "") -> RoutingDecision:
+        """Pre-submit routing used by Desktop middleware to jump/create the target topic chat."""
+        decision = self.get_router().route_for_session(
+            user_text,
+            current_session_id=session_id,
+            hermes_home=self.get_hermes_home(),
+        )
+        if decision.topic_id and decision.action != "passthrough":
+            self.preroute_cache.put(user_text, decision)
+        return decision
 
     # -- Lifecycle -----------------------------------------------------------
 
@@ -268,21 +324,57 @@ class AutoTopicsEngine(ContextEngine):
         if not user_text:
             return None
 
-        # Reuse the routing decision across tool-calling iterations within the same turn.
+        # Reuse the routing decision across tool-calling iterations within the same turn,
+        # or consume a fresh Desktop pre-submit decision without re-running the router.
         turn_key = (self._session_id, user_text)
         with self._inflight_lock:
             if self._inflight_key == turn_key and self._inflight_decision is not None:
                 decision = self._inflight_decision
                 is_first_iter = False
             else:
-                decision = self.get_router().route(user_text)
+                cached = self.preroute_cache.pop(user_text)
+                if cached is not None:
+                    decision = cached
+                else:
+                    decision = self.get_router().route_for_session(
+                        user_text,
+                        current_session_id=self._session_id,
+                        hermes_home=self.get_hermes_home(),
+                    )
+                if decision.action == "passthrough" or not decision.topic_id:
+                    return None
                 self._inflight_key = turn_key
                 self._inflight_decision = decision
                 is_first_iter = True
 
+        topic = store.get_topic(decision.topic_id)
         if is_first_iter:
+            # If Desktop created a brand-new session for this topic, bind it 1:1 immediately.
+            if (
+                self._session_id
+                and topic is not None
+                and not topic.session_id
+                and store.get_topic_by_session(self._session_id) is None
+                and not store.session_has_other_topics(self._session_id, topic.id)
+            ):
+                topic = store.bind_topic_session(topic.id, self._session_id) or topic
+                decision.session_id = self._session_id
+                write_hermes_session_title(
+                    self.get_hermes_home(), self._session_id, topic.title
+                )
             store.set_active_topic_id(decision.topic_id)
             self.badge_registry.set(self._session_id, decision)
+
+        # Native 1 Topic = 1 Session pass-through: when this Hermes session exclusively owns
+        # this topic (and the topic has no turns stranded in an earlier session), keep Hermes's
+        # native request_messages intact so tool calls, reasoning, and attachments stay untouched.
+        if (
+            self._session_id
+            and topic is not None
+            and topic.session_id == self._session_id
+            and not store.session_has_other_topics(self._session_id, topic.id)
+        ):
+            return [*system_msgs, *non_system]
 
         topic_history = store.get_topic_messages(decision.topic_id, max_turns=self.max_topic_turns)
         # Keep strict role alternation: history before the new user message must not end with 'user'.
@@ -352,6 +444,24 @@ class AutoTopicsEngine(ContextEngine):
                 messages=stored_pair,
                 embedding=decision.embedding,
             )
+            topic = store.get_topic(decision.topic_id)
+            if (
+                self._session_id
+                and topic is not None
+                and not topic.session_id
+                and store.get_topic_by_session(self._session_id) is None
+                and not store.session_has_other_topics(self._session_id, topic.id)
+            ):
+                topic = store.bind_topic_session(topic.id, self._session_id) or topic
+            if self._session_id and topic is not None and topic.session_id == self._session_id:
+                home = self.get_hermes_home()
+                title_info = read_hermes_session_title(home, self._session_id)
+                if title_info is not None:
+                    db_title, db_source = title_info
+                    if db_source == "user" and db_title and db_title != topic.title:
+                        store.rename_topic(topic.id, db_title)
+                    elif db_source != "user":
+                        write_hermes_session_title(home, self._session_id, topic.title)
             store.set_active_topic_id(decision.topic_id)
         except Exception as exc:
             logger.warning("Auto-Topics failed to persist turn: %s", exc)
@@ -443,6 +553,31 @@ class AutoTopicsEngine(ContextEngine):
 
         # Deterministic fallback when no LLM is available.
         return "\n".join(snippets[-8:])[:2000]
+
+
+_SHARED_ENGINE_LOCK = threading.Lock()
+_SHARED_ENGINE: Optional[AutoTopicsEngine] = None
+
+
+def set_shared_engine(engine: AutoTopicsEngine) -> None:
+    global _SHARED_ENGINE
+    with _SHARED_ENGINE_LOCK:
+        _SHARED_ENGINE = engine
+
+
+def get_shared_engine() -> AutoTopicsEngine:
+    global _SHARED_ENGINE
+    with _SHARED_ENGINE_LOCK:
+        if _SHARED_ENGINE is None:
+            def _fallback_llm():
+                try:
+                    from agent.plugin_llm import PluginLlm
+                    return PluginLlm(plugin_id="auto-topics")
+                except Exception:
+                    return None
+
+            _SHARED_ENGINE = AutoTopicsEngine(llm_getter=_fallback_llm)
+        return _SHARED_ENGINE
 
 
 def _strip_routing_footer(text: str) -> str:

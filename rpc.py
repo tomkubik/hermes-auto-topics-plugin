@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from .engine import AutoTopicsEngine
+from .router import write_hermes_session_title
 from .store import format_age
 
 
@@ -29,6 +30,7 @@ def _serialize_state(engine: AutoTopicsEngine) -> dict[str, Any]:
                 "age": format_age(t.updated_at),
                 "active": t.id == active_id,
                 "pinned": t.id == pinned_id,
+                "session_id": t.session_id,
             }
             for t in topics
         ],
@@ -60,7 +62,12 @@ def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> 
             return {"ok": False, "error": f"Topic not found: {topic_id}", **_serialize_state(engine)}
         store.set_active_topic_id(topic.id)
         _notify_updated()
-        return {"ok": True, "switched_to": topic.title, **_serialize_state(engine)}
+        return {
+            "ok": True,
+            "switched_to": topic.title,
+            "session_id": topic.session_id,
+            **_serialize_state(engine),
+        }
 
     def rpc_pin(params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         engine = engine_getter()
@@ -76,7 +83,7 @@ def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> 
         store.set_pinned_topic_id(topic.id)
         store.set_active_topic_id(topic.id)
         _notify_updated()
-        return {"ok": True, "pinned": True, **_serialize_state(engine)}
+        return {"ok": True, "pinned": True, "session_id": topic.session_id, **_serialize_state(engine)}
 
     def rpc_set_mode(params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         engine = engine_getter()
@@ -104,8 +111,12 @@ def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> 
         updated = store.rename_topic(topic_id, title) if (topic_id and title) else None
         if updated is None:
             return {"ok": False, "error": "Rename failed", **_serialize_state(engine)}
+        if updated.session_id:
+            write_hermes_session_title(
+                engine.get_hermes_home(), updated.session_id, updated.title, force=True
+            )
         _notify_updated()
-        return {"ok": True, **_serialize_state(engine)}
+        return {"ok": True, "session_id": updated.session_id, **_serialize_state(engine)}
 
     def rpc_turns(params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         engine = engine_getter()
@@ -158,6 +169,47 @@ def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> 
             _notify_updated()
         return {"ok": ok, **_serialize_state(engine)}
 
+    def rpc_route(params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        engine = engine_getter()
+        text = str((params or {}).get("text") or "")
+        session_id = str((params or {}).get("session_id") or "").strip()
+        decision = engine.route_pre_submit(text, session_id=session_id)
+        _notify_updated()
+        return {
+            "ok": True,
+            "action": decision.action,
+            "topic_id": decision.topic_id,
+            "topic_title": decision.topic_title,
+            "session_id": decision.session_id,
+            "method": decision.method,
+            "score": decision.score,
+            **_serialize_state(engine),
+        }
+
+    def rpc_bind_session(params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        engine = engine_getter()
+        store = engine.get_store()
+        topic_id = str((params or {}).get("topic_id") or "").strip()
+        session_id = str((params or {}).get("session_id") or "").strip()
+        title = str((params or {}).get("title") or "").strip()
+        if not topic_id or not session_id:
+            return {"ok": False, "error": "topic_id and session_id required", **_serialize_state(engine)}
+        updated = store.bind_topic_session(topic_id, session_id)
+        if updated is None:
+            return {"ok": False, "error": f"Topic not found: {topic_id}", **_serialize_state(engine)}
+        effective_title = title or updated.title
+        if title and title != updated.title:
+            updated = store.rename_topic(topic_id, title) or updated
+        write_hermes_session_title(engine.get_hermes_home(), session_id, effective_title)
+        _notify_updated()
+        return {
+            "ok": True,
+            "topic_id": updated.id,
+            "session_id": updated.session_id,
+            "title": updated.title,
+            **_serialize_state(engine),
+        }
+
     ctx.register_rpc("list", rpc_list)
     ctx.register_rpc("switch", rpc_switch)
     ctx.register_rpc("pin", rpc_pin)
@@ -166,3 +218,5 @@ def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> 
     ctx.register_rpc("rename", rpc_rename)
     ctx.register_rpc("turns", rpc_turns)
     ctx.register_rpc("delete", rpc_delete)
+    ctx.register_rpc("route", rpc_route)
+    ctx.register_rpc("bind_session", rpc_bind_session)

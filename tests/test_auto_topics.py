@@ -315,6 +315,8 @@ def test_desktop_rpc_methods(tmp_path):
         "rename",
         "turns",
         "delete",
+        "route",
+        "bind_session",
     }
 
     store = engine.get_store()
@@ -420,3 +422,89 @@ def test_fail_open_without_llm_creates_new_topic_when_dissimilar(tmp_path):
     d2 = router.route("Can you remind me what temperature we talked about setting earlier today?")
     assert d2.action == "new"
     assert d2.topic_id != d1.topic_id
+
+
+def test_one_topic_one_session_routing_and_passthrough(tmp_path):
+    import sqlite3
+
+    hermes_home = tmp_path / "hermes_home"
+    hermes_home.mkdir()
+    state_db = hermes_home / "state.db"
+    with sqlite3.connect(str(state_db)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL DEFAULT 'desktop',
+                parent_session_id TEXT,
+                started_at REAL NOT NULL DEFAULT 0,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                title TEXT,
+                title_source TEXT,
+                archived INTEGER NOT NULL DEFAULT 0,
+                hidden INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO sessions(id, source, started_at, message_count, title) VALUES('chat_net', 'desktop', 1.0, 2, 'Old Title')"
+        )
+        conn.execute(
+            "INSERT INTO sessions(id, source, started_at, message_count, title) VALUES('chat_cook', 'desktop', 2.0, 0, '')"
+        )
+
+    llm = FakeLLM(title="Home Network")
+    engine = engine_mod.AutoTopicsEngine(
+        db_path=tmp_path / "topics.db",
+        embedder=FakeEmbedder(),
+        llm_getter=lambda: llm,
+    )
+    engine.on_session_start("chat_net", hermes_home=str(hermes_home))
+
+    # 1. Pre-submit from blank New Chat ("") creates topic, returns action='new', session_id=None
+    r1 = engine.route_pre_submit("Help me configure VLANs on my ethernet switch and router.", session_id="")
+    assert r1.action == "new"
+    assert r1.session_id is None
+    assert r1.topic_title == "Home Network"
+
+    # 2. When Hermes runs turn 1 in newly minted 'chat_net', select_context reuses pre-route,
+    #    binds topic -> 'chat_net', syncs title into state.db, and passes native messages through!
+    sys_msg = {"role": "system", "content": "You are Hermes."}
+    turn1_msgs = [sys_msg, {"role": "user", "content": "Help me configure VLANs on my ethernet switch and router."}]
+    sel1 = engine.select_context(turn1_msgs)
+    assert sel1 == turn1_msgs
+
+    bound = engine.get_store().get_topic(r1.topic_id)
+    assert bound is not None and bound.session_id == "chat_net"
+    with sqlite3.connect(str(state_db)) as conn:
+        title_row = conn.execute("SELECT title, title_source FROM sessions WHERE id = 'chat_net'").fetchone()
+    assert title_row == ("Home Network", "auto_topics")
+
+    engine.on_turn_complete([*turn1_msgs, {"role": "assistant", "content": "Use VLAN 10."}])
+
+    # 3. Typing an unrelated cooking prompt while viewing 'chat_net' routes to a brand-new chat (session_id=None)
+    llm.title = "Garlic Pasta"
+    r2 = engine.route_pre_submit(
+        "Give me a quick weeknight garlic pasta recipe for dinner tonight.",
+        session_id="chat_net",
+    )
+    assert r2.action == "new"
+    assert r2.session_id is None
+    assert r2.topic_id != r1.topic_id
+
+    # Desktop opens 'chat_cook' and submits there:
+    engine.on_session_start("chat_cook", hermes_home=str(hermes_home))
+    turn2_msgs = [sys_msg, {"role": "user", "content": "Give me a quick weeknight garlic pasta recipe for dinner tonight."}]
+    sel2 = engine.select_context(turn2_msgs)
+    assert sel2 == turn2_msgs
+    engine.on_turn_complete([*turn2_msgs, {"role": "assistant", "content": "Boil pasta and saute garlic."}])
+    assert engine.get_store().get_topic(r2.topic_id).session_id == "chat_cook"
+
+    # 4. Typing a networking follow-up while still in 'chat_cook' switches back to 'chat_net'!
+    r3 = engine.route_pre_submit(
+        "Back to the ethernet router: should VLAN 20 be isolated for IoT?",
+        session_id="chat_cook",
+    )
+    assert r3.action == "switch"
+    assert r3.topic_id == r1.topic_id
+    assert r3.session_id == "chat_net"
