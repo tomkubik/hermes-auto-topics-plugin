@@ -35,6 +35,16 @@ def _serialize_state(engine: AutoTopicsEngine) -> dict[str, Any]:
     }
 
 
+def _notify_updated() -> None:
+    try:
+        import sys
+        if "tui_gateway.server" in sys.modules or "hermes_cli.plugin_host_child" in sys.modules:
+            from hermes_cli.plugin_events import broadcast_plugin_event
+            broadcast_plugin_event("auto-topics", "updated", {})
+    except Exception:
+        pass
+
+
 def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> None:
     """Expose plugin.auto-topics.* RPC methods for desktop/plugin.js."""
 
@@ -49,6 +59,7 @@ def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> 
         if topic is None:
             return {"ok": False, "error": f"Topic not found: {topic_id}", **_serialize_state(engine)}
         store.set_active_topic_id(topic.id)
+        _notify_updated()
         return {"ok": True, "switched_to": topic.title, **_serialize_state(engine)}
 
     def rpc_pin(params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
@@ -57,12 +68,14 @@ def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> 
         topic_id = str((params or {}).get("topic_id") or "").strip()
         if not topic_id or store.get_pinned_topic_id() == topic_id:
             store.set_pinned_topic_id(None)
+            _notify_updated()
             return {"ok": True, "pinned": False, **_serialize_state(engine)}
         topic = store.get_topic(topic_id)
         if topic is None:
             return {"ok": False, "error": f"Topic not found: {topic_id}", **_serialize_state(engine)}
         store.set_pinned_topic_id(topic.id)
         store.set_active_topic_id(topic.id)
+        _notify_updated()
         return {"ok": True, "pinned": True, **_serialize_state(engine)}
 
     def rpc_set_mode(params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
@@ -72,6 +85,26 @@ def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> 
         if mode not in {"hybrid", "llm", "off"}:
             return {"ok": False, "error": f"Invalid mode: {mode}", **_serialize_state(engine)}
         store.set_mode(mode)
+        _notify_updated()
+        return {"ok": True, **_serialize_state(engine)}
+
+    def rpc_set_verbose(params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        engine = engine_getter()
+        store = engine.get_store()
+        verbose = bool((params or {}).get("verbose"))
+        store.set_verbose(verbose)
+        _notify_updated()
+        return {"ok": True, **_serialize_state(engine)}
+
+    def rpc_rename(params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        engine = engine_getter()
+        store = engine.get_store()
+        topic_id = str((params or {}).get("topic_id") or "").strip()
+        title = str((params or {}).get("title") or "").strip()
+        updated = store.rename_topic(topic_id, title) if (topic_id and title) else None
+        if updated is None:
+            return {"ok": False, "error": "Rename failed", **_serialize_state(engine)}
+        _notify_updated()
         return {"ok": True, **_serialize_state(engine)}
 
     def rpc_turns(params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
@@ -121,11 +154,15 @@ def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> 
         store = engine.get_store()
         topic_id = str((params or {}).get("topic_id") or "").strip()
         ok = store.delete_topic(topic_id) if topic_id else False
+        if ok:
+            _notify_updated()
         return {"ok": ok, **_serialize_state(engine)}
 
     ctx.register_rpc("list", rpc_list)
     ctx.register_rpc("switch", rpc_switch)
     ctx.register_rpc("pin", rpc_pin)
     ctx.register_rpc("set_mode", rpc_set_mode)
+    ctx.register_rpc("set_verbose", rpc_set_verbose)
+    ctx.register_rpc("rename", rpc_rename)
     ctx.register_rpc("turns", rpc_turns)
     ctx.register_rpc("delete", rpc_delete)

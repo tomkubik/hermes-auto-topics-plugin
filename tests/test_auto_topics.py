@@ -306,7 +306,16 @@ def test_desktop_rpc_methods(tmp_path):
             methods[name] = handler
 
     rpc_mod.register_rpc_methods(FakeCtx(), lambda: engine)
-    assert set(methods) == {"list", "switch", "pin", "set_mode", "turns", "delete"}
+    assert set(methods) == {
+        "list",
+        "switch",
+        "pin",
+        "set_mode",
+        "set_verbose",
+        "rename",
+        "turns",
+        "delete",
+    }
 
     store = engine.get_store()
     t1 = store.create_topic("Robotics")
@@ -337,6 +346,13 @@ def test_desktop_rpc_methods(tmp_path):
 
     mode_res = methods["set_mode"]({"mode": "llm"})
     assert mode_res["mode"] == "llm"
+
+    verbose_res = methods["set_verbose"]({"verbose": True})
+    assert verbose_res["verbose"] is True
+
+    ren_res = methods["rename"]({"topic_id": t1.id, "title": "Combat Robotics"})
+    assert ren_res["ok"] is True
+    assert any(t["title"] == "Combat Robotics" for t in ren_res["topics"])
 
     del_res = methods["delete"]({"topic_id": t2.id})
     assert del_res["ok"] is True

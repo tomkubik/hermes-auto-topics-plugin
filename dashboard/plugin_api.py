@@ -74,6 +74,16 @@ def _serialize_state() -> dict[str, Any]:
     }
 
 
+def _notify_updated() -> None:
+    if "tui_gateway.server" not in sys.modules and "hermes_cli.plugin_host_child" not in sys.modules:
+        return
+    try:
+        from hermes_cli.plugin_events import broadcast_plugin_event
+        broadcast_plugin_event("auto-topics", "updated", {})
+    except Exception:
+        pass
+
+
 @router.get("/list")
 @router.post("/list")
 def api_list() -> dict[str, Any]:
@@ -88,6 +98,7 @@ def api_switch(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str
     if topic is None:
         return {"ok": False, "error": f"Topic not found: {topic_id}", **_serialize_state()}
     store.set_active_topic_id(topic.id)
+    _notify_updated()
     return {"ok": True, "switched_to": topic.title, **_serialize_state()}
 
 
@@ -97,12 +108,14 @@ def api_pin(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, A
     topic_id = str((payload or {}).get("topic_id") or "").strip()
     if not topic_id or store.get_pinned_topic_id() == topic_id:
         store.set_pinned_topic_id(None)
+        _notify_updated()
         return {"ok": True, "pinned": False, **_serialize_state()}
     topic = store.get_topic(topic_id)
     if topic is None:
         return {"ok": False, "error": f"Topic not found: {topic_id}", **_serialize_state()}
     store.set_pinned_topic_id(topic.id)
     store.set_active_topic_id(topic.id)
+    _notify_updated()
     return {"ok": True, "pinned": True, **_serialize_state()}
 
 
@@ -113,6 +126,28 @@ def api_set_mode(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[s
     if mode not in {"hybrid", "llm", "off"}:
         return {"ok": False, "error": f"Invalid mode: {mode}", **_serialize_state()}
     store.set_mode(mode)
+    _notify_updated()
+    return {"ok": True, **_serialize_state()}
+
+
+@router.post("/set_verbose")
+def api_set_verbose(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    store, _ = _get_store()
+    verbose = bool((payload or {}).get("verbose"))
+    store.set_verbose(verbose)
+    _notify_updated()
+    return {"ok": True, **_serialize_state()}
+
+
+@router.post("/rename")
+def api_rename(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    store, _ = _get_store()
+    topic_id = str((payload or {}).get("topic_id") or "").strip()
+    title = str((payload or {}).get("title") or "").strip()
+    updated = store.rename_topic(topic_id, title) if (topic_id and title) else None
+    if updated is None:
+        return {"ok": False, "error": "Rename failed", **_serialize_state()}
+    _notify_updated()
     return {"ok": True, **_serialize_state()}
 
 
@@ -164,4 +199,6 @@ def api_delete(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str
     store, _ = _get_store()
     topic_id = str((payload or {}).get("topic_id") or "").strip()
     ok = store.delete_topic(topic_id) if topic_id else False
+    if ok:
+        _notify_updated()
     return {"ok": ok, **_serialize_state()}

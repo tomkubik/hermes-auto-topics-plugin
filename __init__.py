@@ -60,18 +60,22 @@ def register(ctx) -> None:
         decision = badge_registry.pop(session_id)
         if decision is None:
             return None
+        payload = {
+            "action": decision.action,
+            "topic_id": decision.topic_id,
+            "topic_title": decision.topic_title,
+            "method": decision.method,
+        }
         try:
             if session_id and hasattr(ctx, "emit_to_session"):
-                ctx.emit_to_session(
-                    session_id,
-                    "routed",
-                    {
-                        "action": decision.action,
-                        "topic_id": decision.topic_id,
-                        "topic_title": decision.topic_title,
-                        "method": decision.method,
-                    },
-                )
+                ctx.emit_to_session(session_id, "routed", payload)
+        except Exception:
+            pass
+        try:
+            import sys
+            if "tui_gateway.server" in sys.modules or "hermes_cli.plugin_host_child" in sys.modules:
+                from hermes_cli.plugin_events import broadcast_plugin_event
+                broadcast_plugin_event("auto-topics", "routed", payload)
         except Exception:
             pass
         verbose = engine.get_store().is_verbose()
