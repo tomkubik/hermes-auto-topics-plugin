@@ -211,6 +211,10 @@ class AutoTopicsEngine(ContextEngine):
             max_topic_turns=self.max_topic_turns,
         )
         clone.threshold_tokens = self.threshold_tokens
+        clone.threshold_tokens_cap = self.threshold_tokens_cap
+        clone.model_thresholds = dict(self.model_thresholds)
+        if hasattr(self, "_config_threshold_percent"):
+            clone._config_threshold_percent = self._config_threshold_percent
         clone.protect_first_n = self.protect_first_n
         clone.protect_last_n = self.protect_last_n
         return clone
@@ -241,6 +245,7 @@ class AutoTopicsEngine(ContextEngine):
         self.last_prompt_tokens = 0
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
+        self.compression_count = 0
         with self._inflight_lock:
             self._inflight_key = None
             self._inflight_decision = None
@@ -264,15 +269,18 @@ class AutoTopicsEngine(ContextEngine):
         store = self.get_store()
         active_id = store.get_active_topic_id()
         active = store.get_topic(active_id) if active_id else None
+        last_prompt = max(self.last_prompt_tokens, 0)
+        usage_percent = min(100, last_prompt / self.context_length * 100) if self.context_length else 0
         return {
             "engine": self.name,
             "mode": store.get_mode(),
             "active_topic": active.title if active else None,
             "topic_count": len(store.list_topics(limit=500)),
             "embedder": self.get_embedder().status_text,
-            "last_prompt_tokens": self.last_prompt_tokens,
+            "last_prompt_tokens": last_prompt,
             "threshold_tokens": self.threshold_tokens,
             "context_length": self.context_length,
+            "usage_percent": usage_percent,
             "compression_count": self.compression_count,
         }
 

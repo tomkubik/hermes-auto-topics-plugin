@@ -198,41 +198,58 @@ def register_commands(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> Non
             return "Active topic not found."
         return f"Renamed active topic to **{updated.title}**."
 
-    ctx.register_command(
+    existing_cmds: set[str] = set()
+    if type(ctx).__name__ == "_EngineCollector":
+        try:
+            from hermes_cli.plugins import get_plugin_manager
+
+            existing_cmds = set(getattr(get_plugin_manager(), "_plugin_commands", {}).keys())
+        except Exception:
+            existing_cmds = set()
+
+    def _register(name: str, handler, *, description: str, args_hint: str = "") -> None:
+        if name in existing_cmds:
+            return
+        if args_hint:
+            ctx.register_command(name, handler, description=description, args_hint=args_hint)
+        else:
+            ctx.register_command(name, handler, description=description)
+
+    _register(
         "topics",
         handle_topics,
         description="List, switch, or configure Auto-Topics",
         args_hint="[number|name|mode|verbose|status]",
     )
-    ctx.register_command(
+    _register(
         "move",
         handle_move,
         description="Move the last turn to another topic (or 'new [title]')",
         args_hint="<topic|new [title]>",
     )
-    ctx.register_command(
+    _register(
         "back",
         handle_back,
         description="Undo the last topic switch and move the last turn back",
     )
-    ctx.register_command(
+    _register(
         "pin",
         handle_pin,
         description="Pin routing to the current (or named) topic",
         args_hint="[topic]",
     )
-    ctx.register_command(
+    _register(
         "unpin",
         handle_unpin,
         description="Unpin topic routing and resume auto-sorting",
     )
-    ctx.register_command(
+    _register(
         "merge",
         handle_merge,
         description="Merge a source topic into a target topic",
         args_hint="<src> <dst>",
     )
-    ctx.register_command(
+    _register(
         "rename",
         handle_rename,
         description="Rename the active auto-topic",

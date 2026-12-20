@@ -236,17 +236,23 @@ def write_hermes_session_title(
             if not force and existing_source == "user":
                 return False
             new_source = "user" if force else "auto_topics"
-            if has_source:
-                conn.execute(
-                    "UPDATE sessions SET title = ?, title_source = ? WHERE id = ?",
-                    (clean_title, new_source, clean_sid),
-                )
-            else:
-                conn.execute(
-                    "UPDATE sessions SET title = ? WHERE id = ?",
-                    (clean_title, clean_sid),
-                )
-            return True
+            for attempt in range(1, 11):
+                candidate = clean_title if attempt == 1 else f"{clean_title} ({attempt})"
+                try:
+                    if has_source:
+                        conn.execute(
+                            "UPDATE sessions SET title = ?, title_source = ? WHERE id = ?",
+                            (candidate, new_source, clean_sid),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE sessions SET title = ? WHERE id = ?",
+                            (candidate, clean_sid),
+                        )
+                    return True
+                except sqlite3.IntegrityError:
+                    continue
+            return False
     except Exception as exc:
         logger.debug("Auto-Topics state.db title sync skipped: %s", exc)
         return False

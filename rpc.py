@@ -157,6 +157,7 @@ def register_rpc_methods(ctx, engine_getter: Callable[[], AutoTopicsEngine]) -> 
             "topic_id": topic.id,
             "title": topic.title,
             "turn_count": topic.turn_count,
+            "session_id": topic.session_id,
             "turns": turns,
         }
 

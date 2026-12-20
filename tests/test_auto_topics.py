@@ -508,3 +508,54 @@ def test_one_topic_one_session_routing_and_passthrough(tmp_path):
     assert r3.action == "switch"
     assert r3.topic_id == r1.topic_id
     assert r3.session_id == "chat_net"
+
+
+def test_hermes_v1_compat_unique_titles_status_reset_and_clone(tmp_path):
+    import sqlite3
+
+    hermes_home = tmp_path / "hermes_home"
+    hermes_home.mkdir()
+    state_db = hermes_home / "state.db"
+    with sqlite3.connect(str(state_db)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL DEFAULT 'desktop',
+                title TEXT,
+                title_source TEXT
+            )
+            """
+        )
+        conn.execute("CREATE UNIQUE INDEX idx_sessions_title_unique ON sessions(title) WHERE title IS NOT NULL")
+        conn.execute("INSERT INTO sessions(id, title, title_source) VALUES('s1', 'Home Network', 'auto_topics')")
+        conn.execute("INSERT INTO sessions(id, title, title_source) VALUES('s2', '', '')")
+
+    assert router_mod.write_hermes_session_title(hermes_home, "s2", "Home Network") is True
+    with sqlite3.connect(str(state_db)) as conn:
+        row = conn.execute("SELECT title, title_source FROM sessions WHERE id = 's2'").fetchone()
+    assert row == ("Home Network (2)", "auto_topics")
+
+    engine = engine_mod.AutoTopicsEngine(
+        db_path=tmp_path / "topics.db",
+        embedder=FakeEmbedder(),
+        context_length=100_000,
+    )
+    engine.threshold_tokens_cap = 50_000
+    engine.model_thresholds = {"gemini": 0.8}
+    engine._config_threshold_percent = 0.7
+    engine.update_from_response({"prompt_tokens": 25_000, "completion_tokens": 500})
+    engine.compression_count = 2
+
+    status = engine.get_status()
+    assert status["usage_percent"] == 25.0
+    assert status["compression_count"] == 2
+
+    clone = engine.clone_for_agent()
+    assert clone.threshold_tokens_cap == 50_000
+    assert clone.model_thresholds == {"gemini": 0.8}
+    assert clone._config_threshold_percent == 0.7
+
+    engine.on_session_reset()
+    assert engine.last_prompt_tokens == 0
+    assert engine.compression_count == 0
